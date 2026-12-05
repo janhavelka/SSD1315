@@ -26,6 +26,9 @@ later removed. Use [README.md](README.md) for current contracts and
 
 ### Fixed
 
+- Stop recompiling the framework after each commit in PlatformIO builds:
+  `generate_version.py` also runs as a `post:` script and adds the build
+  metadata and commit to project sources only.
 - Select the root README explicitly as Doxygen's main page so versions matching
   bare filenames do not also select a nested README.
 
