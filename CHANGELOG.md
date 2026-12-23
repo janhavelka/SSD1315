@@ -172,25 +172,33 @@ later removed. Use [README.md](README.md) for current contracts and
 
 ## [4.0.2] - 2026-08-05
 
-### Fixed
+These changes were included in this published release; their earlier numbered
+notes did not correspond to separate published GitHub releases.
 
-- Keep modeled panel power `UNKNOWN` when caller invalidation, an ambiguous raw
-  command, or a failed sleep/wake command interrupts the legacy wake delay. A
-  later `tick()` can no longer promote invalidated state back to `ON` without a
-  successful resync.
-- Prevent blocking `begin()`/`recover()` compatibility calls from mistaking
-  confirmed operation progress for a stalled injected clock. Minimum payload
-  budgets can now complete the documented 1,058-callback 128x64 resync while a
-  clock remains constant; a genuinely stalled display-on interval still fails
-  deterministically.
-- Configure Arduino `Wire` frequency in the fallible `begin(sda, scl,
-  frequency)` call. The Arduino-ESP32 NG I2C HAL used by both pinned stacks
-  can apply a later `setClock()` change but report failure when no device
-  handles exist; the redundant call made reliable initialization checks
-  impossible and stopped the first hardened HIL firmware before display init.
-- Accept the stable unquoted/reordered `idf_component.yml` serialization
-  produced by pioarduino 55.03.311 and ignore its root-manifest backup so
-  repeated Arduino builds do not leave misleading metadata changes.
+### Added
+
+**Documentation**
+
+- Added an exact-commit release procedure with validation, CI verification,
+  annotated tagging, and GitHub publication commands. Doxygen now excludes HIL
+  evidence pages from the generated public API site.
+
+**Validation**
+
+- Added the dated pioarduino 55.03.311 COM21 report. Exact ESP32-S3 N16R8
+  identity, smoke, combined functional/retention cleanup, benchmark, the
+  77-command Arduino plan before and after soak, and a measured 97,000-
+  operation hour passed serial validation with zero driver failures, resets,
+  serial interruptions, or heap change. Visual, electrical, reset-pin,
+  physical-fault, and production-owner qualification remain open.
+
+**Earlier development work**
+
+- Added the COM21 ESP32-S3 v4 serial-HIL report, including a measured
+  96,500-operation hour and post-soak 77-command pass; simplified the
+  maintained validation ledger; and refreshed the then-current external
+  integration gates without promoting ACK-only or serial evidence to hardware
+  identity or field qualification.
 
 ### Changed
 
@@ -222,13 +230,8 @@ later removed. Use [README.md](README.md) for current contracts and
 - Reduced release packages by excluding repository-only vendor PDFs and their
   duplicate raw OCR transcripts while retaining curated command/source notes.
 
-### Documentation
+**Documentation**
 
-- Corrected page-buffer Doxygen examples so a completed page is advanced only
-  after its cooperative flush result is consumed. Clarified the 17-callback/
-  20-command initialization sequence, multi-transaction callback bounds,
-  counted health diagnostics, deprecated compatibility APIs, application-owned
-  pins, and the fade interval encoding.
 - Re-audited the retained controller and Wisevision PDFs. Split external-VCC
   and internal-charge-pump sequencing, documented the `0x8D,0x10` shutdown
   erratum and the `12.5 µA` OCR loss, and clarified I2C continuation semantics.
@@ -236,25 +239,36 @@ later removed. Use [README.md](README.md) for current contracts and
   the curated extractions.
 - Refreshed release-candidate/CI status and native ESP-IDF version, target, and
   example-default documentation.
-- Added an exact-commit release procedure with validation, CI verification,
-  annotated tagging, and GitHub publication commands. Doxygen now excludes HIL
-  evidence pages from the generated public API site.
 
-### Validation
+### Fixed
 
-- Added the dated pioarduino 55.03.311 COM21 report. Exact ESP32-S3 N16R8
-  identity, smoke, combined functional/retention cleanup, benchmark, the
-  77-command Arduino plan before and after soak, and a measured 97,000-
-  operation hour passed serial validation with zero driver failures, resets,
-  serial interruptions, or heap change. Visual, electrical, reset-pin,
-  physical-fault, and production-owner qualification remain open.
+- Keep modeled panel power `UNKNOWN` when caller invalidation, an ambiguous raw
+  command, or a failed sleep/wake command interrupts the legacy wake delay. A
+  later `tick()` can no longer promote invalidated state back to `ON` without a
+  successful resync.
+- Prevent blocking `begin()`/`recover()` compatibility calls from mistaking
+  confirmed operation progress for a stalled injected clock. Minimum payload
+  budgets can now complete the documented 1,058-callback 128x64 resync while a
+  clock remains constant; a genuinely stalled display-on interval still fails
+  deterministically.
+- Configure Arduino `Wire` frequency in the fallible `begin(sda, scl,
+  frequency)` call. The Arduino-ESP32 NG I2C HAL used by both pinned stacks
+  can apply a later `setClock()` change but report failure when no device
+  handles exist; the redundant call made reliable initialization checks
+  impossible and stopped the first hardened HIL firmware before display init.
+- Accept the stable unquoted/reordered `idf_component.yml` serialization
+  produced by pioarduino 55.03.311 and ignore its root-manifest backup so
+  repeated Arduino builds do not leave misleading metadata changes.
 
-### Includes earlier development work
+**Documentation**
 
-These changes were included in this published release; their earlier numbered
-notes did not correspond to separate published GitHub releases.
+- Corrected page-buffer Doxygen examples so a completed page is advanced only
+  after its cooperative flush result is consumed. Clarified the 17-callback/
+  20-command initialization sequence, multi-transaction callback bounds,
+  counted health diagnostics, deprecated compatibility APIs, application-owned
+  pins, and the fade interval encoding.
 
-#### Fixed
+**Earlier development work**
 
 - Made Arduino diagnostic command matching exact, so aliases such as `ver` no
   longer swallow `verbose`, and `flush`/`fill` no longer swallow
@@ -297,16 +311,8 @@ notes did not correspond to separate published GitHub releases.
   cross-transaction result attribution.
 - Added CI dry-run coverage for the benchmark and Arduino extended HIL plans,
   and made release-package validation require the current COM21 report.
-
-#### Documentation
-
 - Corrected `waitFlush()` Doxygen: it can invoke only the injected cooperative
   yield hook; there is no hidden platform yield.
-- Added the COM21 ESP32-S3 v4 serial-HIL report, including a measured
-  96,500-operation hour and post-soak 77-command pass; simplified the
-  maintained validation ledger; and refreshed the then-current external
-  integration gates without promoting ACK-only or serial evidence to hardware
-  identity or field qualification.
 
 ## [4.0.0] - 2026-07-22
 
@@ -382,30 +388,8 @@ This is a breaking transport and lifecycle release.
   address NACK retains the definite-no-effect model. Direct wake refuses dirty
   control state.
 
-### Deprecated
+**Documentation**
 
-- `clearOnRecover`, auto-sleep, and page-cycle configuration/accessors remain
-  compatibility storage only. Application policy should schedule explicit
-  operations.
-- Blocking `begin()` and `recover()` remain available for compatibility but are
-  not the production shared-bus-owner interface.
-
-### Removed
-
-- Removed the unused `I2cWriteReadFn`/`Config::i2cWriteRead` hook from the
-  write-only SSD1315 transport contract.
-
-### Fixed
-
-- Pinned the Arduino PlatformIO environments to the immutable pioarduino
-  `54.03.20` release archive so clean CI runners resolve the same platform as
-  developer machines instead of looking for a nonexistent registry version.
-
-### Documentation
-
-- Removed completed task prompts and the superseded 91-test internal stress
-  report after preserving current contracts and validation status in maintained
-  documentation and the 118-test suite.
 - Replaced the completed TunnelMonitor suitability-audit diary with a concise,
   package-excluded integration-gate document containing only current target
   facts, blockers, and required adoption validation.
@@ -430,14 +414,41 @@ This is a breaking transport and lifecycle release.
   production shared-bus templates and documented `pio test -e native` as the
   host/native validation command.
 
+### Deprecated
+
+- `clearOnRecover`, auto-sleep, and page-cycle configuration/accessors remain
+  compatibility storage only. Application policy should schedule explicit
+  operations.
+- Blocking `begin()` and `recover()` remain available for compatibility but are
+  not the production shared-bus-owner interface.
+
+### Removed
+
+- Removed the unused `I2cWriteReadFn`/`Config::i2cWriteRead` hook from the
+  write-only SSD1315 transport contract.
+
+**Documentation**
+
+- Removed completed task prompts and the superseded 91-test internal stress
+  report after preserving current contracts and validation status in maintained
+  documentation and the 118-test suite.
+
+### Fixed
+
+- Pinned the Arduino PlatformIO environments to the immutable pioarduino
+  `54.03.20` release archive so clean CI runners resolve the same platform as
+  developer machines instead of looking for a nonexistent registry version.
+
 ## [3.0.0] - 2026-06-29
 
-### SemVer
+**SemVer**
+
 - Version metadata is set to `3.0.0` because latched
   offline operations now return `DRIVER_OFFLINE` instead of `BUSY`, which can
   affect callers that branch on exact status codes.
 
 ### Added
+
 - Added `Config::externalBufferSizeBytes` and native regressions so caller-owned
   framebuffers are size-checked before any I2C transaction.
 - Added `Err::BUFFER_TOO_SMALL` and `Err::DRIVER_OFFLINE` for distinguishable
@@ -448,6 +459,7 @@ This is a breaking transport and lifecycle release.
   heartbeat, reset reason, free heap, and minimum free heap.
 
 ### Changed
+
 - `pollFlush(nowMs, 0, 0)` is now a no-I2C query for active flushes, and flush
   timeout expiration uses the exact `elapsed >= flushTimeoutMs` boundary.
 - Generated version metadata now defaults to deterministic `"unknown"` build
@@ -464,6 +476,7 @@ This is a breaking transport and lifecycle release.
   the telemetry-bearing functional command sequence.
 
 ### Fixed
+
 - Hardened the example CLI parser against null output buffers, zero buffer
   sizes, malformed integer tokens, and narrowing overflow.
 - Expanded the core guard against framework leakage in `include/` and `src/`.
@@ -665,30 +678,31 @@ This is the next real release after `1.2.0`.
 
 ## [1.1.2] - 2026-04-03
 
-### Added
-- `Version.h` is exposed from the supported public headers so version constants are available from both `SSD1315.h` and `ssd1315/SSD1315.h`.
-
-### Changed
-- README documentation now reflects the current defaults, non-blocking page-buffer behavior, and shipped reference files.
-- Public-header and metadata documentation now describe both the legacy shim include and the canonical `ssd1315/SSD1315.h` path.
-
-### Fixed
-- README wording for defaults and the `probe()` / `nextPage()` behavior now matches the implementation.
-
-### Includes earlier development work
-
 These changes were included in this published release; their earlier numbered
 notes did not correspond to separate published GitHub releases.
 
-#### Added
+### Added
+
+- `Version.h` is exposed from the supported public headers so version constants are available from both `SSD1315.h` and `ssd1315/SSD1315.h`.
+
+**Earlier development work**
 
 - `inProgress()` convenience method on `Status` struct.
 
-#### Changed
+### Changed
+
+- README documentation now reflects the current defaults, non-blocking page-buffer behavior, and shipped reference files.
+- Public-header and metadata documentation now describe both the legacy shim include and the canonical `ssd1315/SSD1315.h` path.
+
+**Earlier development work**
 
 - `I2cScanner.h`: standardized `#if defined(ESP32)` to `#if defined(ARDUINO_ARCH_ESP32)` for portability.
 - `I2cTransport.h`: standardized all ESP32 preprocessor guards to `ARDUINO_ARCH_ESP32`.
 - `Log.h`: added `LOGV` runtime-verbose macro, added `#ifndef LOG_SERIAL` guard for override support.
+
+### Fixed
+
+- README wording for defaults and the `probe()` / `nextPage()` behavior now matches the implementation.
 
 ## [1.1.0] - 2026-03-01
 
@@ -736,21 +750,17 @@ notes did not correspond to separate published GitHub releases.
 
 ## [1.0.0] - 2026-01-20
 
+These changes were included in this published release; their earlier numbered
+notes did not correspond to separate published GitHub releases.
+
 ### Added
+
 - First stable release
 - Complete API documentation
 - Complete bring-up examples for the release feature set
 - Health and stress test example (02)
 
-### Changed
-- Promoted from pre-release to stable
-
-### Includes earlier development work
-
-These changes were included in this published release; their earlier numbered
-notes did not correspond to separate published GitHub releases.
-
-#### Added
+**Earlier development work**
 
 - Enhanced examples with comprehensive interactive demos
 - Page buffer mode example (01) with improved rendering logic
@@ -793,7 +803,11 @@ notes did not correspond to separate published GitHub releases.
 - Full Doxygen documentation for public API
 - ESP32-S2 and ESP32-S3 support
 
-#### Changed
+### Changed
+
+- Promoted from pre-release to stable
+
+**Earlier development work**
 
 - Example 00: Expanded from basic drawing to full interactive demo
 - Example 01: Improved page buffer drawing with conditional rendering
@@ -802,7 +816,11 @@ notes did not correspond to separate published GitHub releases.
 - Updated `nextPage()` to use proper `waitFlush()` instead of manual blocking
 - Format specifiers: uint32_t consistently uses %u (not %lu on ESP32)
 
-#### Fixed
+### Deprecated
+
+- Example 02 functionality moved to Example 00 (consolidated)
+
+### Fixed
 
 - **Critical:** Fixed `nextPage()` blocking flush hanging watchdog (was calling `tickFlush(0)` without delays)
 - **Critical:** Fixed demo state timing underflow (recapture time before state duration check)
@@ -810,10 +828,6 @@ notes did not correspond to separate published GitHub releases.
 - Fixed page buffer drawing overlapping text (conditional rendering by Y offset)
 - Removed vertical scroll from example 00 (confusing diagonal behavior due to hardware limits)
 - Improved error handling in `nextPage()` (exit iteration on flush failure)
-
-#### Deprecated
-
-- Example 02 functionality moved to Example 00 (consolidated)
 
 [Unreleased]: https://github.com/janhavelka/SSD1315/compare/v4.0.3...HEAD
 [4.0.3]: https://github.com/janhavelka/SSD1315/compare/v4.0.2...v4.0.3
