@@ -2,30 +2,64 @@
 
 2026-12-25 · [`main` at `a3c32c2afab1`](https://github.com/janhavelka/SSD1315/commit/a3c32c2afab163018847fbd9cdd2f2d8248a9796)
 
-**1 open finding** · 1 low
+**1 finding reviewed · 1 confirmed (low) · 0 rejected**
 
-Rechecked 2026-12-26 against `07f889d`. A fresh C++17 host probe drew unclipped circles centered at (30,30). The left cardinal pixel was clear for radii 1 through 3. Both horizontal extremes were set for every radius from 4 through 16.
+## 1. Filled circles with radii 1–3 leave the leftmost pixel unchanged
+
+**Open · Low** — Reproduced on 2026-12-27 at [`6a65af6`](https://github.com/janhavelka/SSD1315/commit/6a65af640cd366374d1c5d2a47781e02ef20b764).
+When the point `(cx - r, cy)` is in the active framebuffer, drawing on a
+clear background leaves a one-pixel gap and erasing on a filled background
+leaves one pixel set. The host probe made zero transport calls. Physical
+display behavior was not measured.
+
+### Reproduction
+
+Set `Config::i2cWrite` to a callback returning `TransportResult::Ok()` and
+check that `attach()` succeeds with the default 128×64 geometry. For each
+radius, call `clear()` then `fillCircle(10, 10, r, true)`. Repeat with
+`fill()` then `fillCircle(10, 10, r, false)`. Read the left and right
+pixels at `(10 - r, 10)` and `(10 + r, 10)` with `getPixel()`.
+Both pixels should match the requested state.
+
+| Radius | Draw, left / right | Erase, left / right | Verdict |
+| --- | --- | --- | --- |
+| 1 | 0 / 1 | 1 / 0 | Left unchanged |
+| 2 | 0 / 1 | 1 / 0 | Left unchanged |
+| 3 | 0 / 1 | 1 / 0 | Left unchanged |
+| 4 | 1 / 1 | 0 / 0 | Control passed |
+
+The C++17 host probe also compared raw framebuffer bits with `getPixel()`
+and checked both axes of symmetry at (64, 32) for radii 0–31 and at (10, 3)
+in the first one-page window for radii 0–3. Only the left/right pair on the
+center row differed at radii 1–3. The center, top, bottom and right pixels
+matched the requested state. The separate `drawCircle()` outline passed
+all four cardinal checks.
+
+### Cause and recommended fix
+
+In [`fillCircle()`](https://github.com/janhavelka/SSD1315/blob/6a65af640cd366374d1c5d2a47781e02ef20b764/src/SSD1315.cpp#L3188-L3205),
+the first iteration has `x = r` and `y = 0`. The guard skips both reflected
+spans. Only `cx - y` duplicates the center column. The skipped `cx - x`
+span is the leftmost pixel. The first update sets `err = 3`, so
+`2 * (err - x) + 1 > 0` decrements `x` immediately for radii 1–3.
+For larger radii the next iteration still has `x = r` and covers that pixel.
+Radius zero uses [a separate path](https://github.com/janhavelka/SSD1315/blob/6a65af640cd366374d1c5d2a47781e02ef20b764/src/SSD1315.cpp#L3153-L3158).
+
+Move the `cx - x` span outside the `y != 0` guard. Keep the guard on
+`cx - y` and correct the comment about duplicate columns.
+
+**Regression coverage** — All 157 native tests passed on `6a65af6`.
+The [extreme-coordinate test](https://github.com/janhavelka/SSD1315/blob/6a65af640cd366374d1c5d2a47781e02ef20b764/test/native/test_basic.cpp#L2720-L2745)
+and [buffer guard test](https://github.com/janhavelka/SSD1315/blob/6a65af640cd366374d1c5d2a47781e02ef20b764/test/native/test_basic.cpp#L2789-L2871)
+do not check this symmetry. A regression test should assert the center and
+all four cardinal pixels for drawing and erasing at radii 1–4, then compare
+mirrored pixel pairs.
 
 ## Original review and evidence
 
-Framebuffer drawing and clipped geometry, dirty-page tracking, page-buffer iteration, transport adapters, cooperative and blocking lifecycle, flush budgets, control-state invalidation, and scroll transitions.
-
-Reviewed source, public contracts, controller reference, workflow and native test coverage. Compiled a C++17 probe with the unmodified SSD1315.cpp and a terminal success transport callback. fillCircle(10,10,1) reported left=0, right=1, center=1, top=1, bottom=1. The radius-4 control reported all five points set. Physical display behavior was not measured.
-
-The native Unity test binary passed all 157 tests with none ignored. It was built directly from the driver and test sources with MinGW GCC 15.1 on Windows. The first run outside the checkout could not find two repository files. Running the same binary from the project root resolved both file checks.
-
-[`src/SSD1315.cpp:658-795`](https://github.com/janhavelka/SSD1315/blob/a3c32c2afab163018847fbd9cdd2f2d8248a9796/src/SSD1315.cpp#L658-L795) · [`src/SSD1315.cpp:819-1077`](https://github.com/janhavelka/SSD1315/blob/a3c32c2afab163018847fbd9cdd2f2d8248a9796/src/SSD1315.cpp#L819-L1077) · [`src/SSD1315.cpp:1128-1509`](https://github.com/janhavelka/SSD1315/blob/a3c32c2afab163018847fbd9cdd2f2d8248a9796/src/SSD1315.cpp#L1128-L1509) · [`src/SSD1315.cpp:1530-1699`](https://github.com/janhavelka/SSD1315/blob/a3c32c2afab163018847fbd9cdd2f2d8248a9796/src/SSD1315.cpp#L1530-L1699) · [`src/SSD1315.cpp:1828-1948`](https://github.com/janhavelka/SSD1315/blob/a3c32c2afab163018847fbd9cdd2f2d8248a9796/src/SSD1315.cpp#L1828-L1948) · [`src/SSD1315.cpp:2018-2357`](https://github.com/janhavelka/SSD1315/blob/a3c32c2afab163018847fbd9cdd2f2d8248a9796/src/SSD1315.cpp#L2018-L2357) · [`src/SSD1315.cpp:2427-2527`](https://github.com/janhavelka/SSD1315/blob/a3c32c2afab163018847fbd9cdd2f2d8248a9796/src/SSD1315.cpp#L2427-L2527) · [`src/SSD1315.cpp:2606-2832`](https://github.com/janhavelka/SSD1315/blob/a3c32c2afab163018847fbd9cdd2f2d8248a9796/src/SSD1315.cpp#L2606-L2832) · [`src/SSD1315.cpp:2888-3423`](https://github.com/janhavelka/SSD1315/blob/a3c32c2afab163018847fbd9cdd2f2d8248a9796/src/SSD1315.cpp#L2888-L3423) · [`src/SSD1315.cpp:3477-3618`](https://github.com/janhavelka/SSD1315/blob/a3c32c2afab163018847fbd9cdd2f2d8248a9796/src/SSD1315.cpp#L3477-L3618) · [`examples/common/I2cTransport.h:50-90`](https://github.com/janhavelka/SSD1315/blob/a3c32c2afab163018847fbd9cdd2f2d8248a9796/examples/common/I2cTransport.h#L50-L90) · [`examples/common/IdfI2cTransport.cpp:113-159`](https://github.com/janhavelka/SSD1315/blob/a3c32c2afab163018847fbd9cdd2f2d8248a9796/examples/common/IdfI2cTransport.cpp#L113-L159)
-
-## 1. Filled circles with radii 1 to 3 omit their leftmost pixel
-
-**Low** · The missing pixel affects the symmetry of small shapes in the framebuffer.
-
-[`src/SSD1315.cpp:3188-3205`](https://github.com/janhavelka/SSD1315/blob/a3c32c2afab163018847fbd9cdd2f2d8248a9796/src/SSD1315.cpp#L3188-L3205) · [`include/ssd1315/SSD1315.h:1057-1066`](https://github.com/janhavelka/SSD1315/blob/a3c32c2afab163018847fbd9cdd2f2d8248a9796/include/ssd1315/SSD1315.h#L1057-L1066)
-
-**Reproduction** Attach a default framebuffer, clear it, call fillCircle(10,10,1,true), then read pixels at (9,10) and (11,10).
-
-**Observed behavior** The left cardinal pixel stays clear while the right cardinal pixel is set, producing an asymmetric filled circle. At y=0 the code skips both reflected spans, although cx-x is a distinct column. For radii 1 through 3 the first update decrements `x`, so later iterations cannot fill the omitted extreme.
-
-**Recommended fix** Always emit the distinct span at cx-x. Deduplicate only coincident coordinates, such as the two central spans when y=0.
-
-**Regression test** Add literal framebuffer assertions for all four cardinal pixels and the center of filled circles with radii 1 through 4, plus symmetry checks for both drawing and erasing.
+The [original audit and source links](https://github.com/janhavelka/SSD1315/blob/6a65af640cd366374d1c5d2a47781e02ef20b764/docs/functional-audit-2026-12-25.md#original-review-and-evidence)
+cover framebuffer geometry, dirty pages, page iteration, transport adapters,
+lifecycle, flush budgets, control invalidation and scrolling. The December 25
+probe reproduced the gap at radius 1. The December 26 recheck at `07f889d`
+narrowed the affected range to radii 1–3. The [public contract](https://github.com/janhavelka/SSD1315/blob/6a65af640cd366374d1c5d2a47781e02ef20b764/include/ssd1315/SSD1315.h#L1057-L1066)
+and driver source were unchanged across all three checks.
