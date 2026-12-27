@@ -16,9 +16,16 @@ Common control bytes:
 |---:|---|
 | `0x00` | Command stream, continuation clear. |
 | `0x40` | Data stream, continuation clear. |
-| `0x80` | Single command follows, continuation set for another control byte. |
+| `0x80` | One command-stream byte follows, then another control byte. |
 | `0xC0` | Single data byte follows, continuation set for another control byte. |
 
 GDDRAM write behavior: after a data byte is written, the GDDRAM column address pointer increments automatically. Source: SSD1315 datasheet, pp. 16, 46-49.
 
-For a full 128 x 64 update in horizontal addressing mode, set `0x20,0x00`, column range `0x21,0x00,0x7F`, page range `0x22,0x00,0x07`, then send 1024 GDDRAM data bytes under control byte `0x40`. Source: SSD1315 datasheet, pp. 16, 21, 47-49.
+Horizontal addressing allows a single 128 x 64 window with `0x20,0x00`,
+column range `0x21,0x00,0x7F` and page range `0x22,0x00,0x07` (SSD1315
+datasheet, pp. 16, 21, 47–49).
+
+The driver selects horizontal mode at initialization. A flush sets separate
+column and page ranges for each dirty page and splits data into bounded
+transactions. Each starts with `0x40`. A full 128 x 64 rewrite carries 1024
+payload bytes in total.

@@ -19,15 +19,18 @@ later removed. Use [README.md](README.md) for current contracts and
   `Config::i2cTimeoutMs` remains the driver callback budget for mutex wait plus
   one transmit attempt. Migrate native callers to the new name and omit the
   old timeout argument. Arduino's `initWire()` timeout behavior is unchanged.
-- Refresh the documentation map, API timing/health guidance, native build and
-  release procedures, and HIL coverage descriptions against the maintained
-  source. Retain dated evidence separately from current usage instructions.
-- Unified author, copyright and contact metadata: THYMOS Solution s.r.o., Jan Havelka, info@thymos.cz.
+- Clarify page-window advancement, partial flushes, polling budgets, clock
+  requirements and raw command effects. Update build, release and hardware
+  validation guidance.
+- Unify author, copyright and contact metadata for THYMOS Solution s.r.o. and
+  Jan Havelka (info@thymos.cz).
 
 ### Fixed
 
 - Fix `fillCircle()` leaving the leftmost pixel unchanged when drawing or
   erasing circles with radii 1–3.
+- Use the driver's canonical error names in Arduino diagnostics so codes such
+  as `CANCELLED` and `CONTROL_STATE_UNKNOWN` print correctly.
 - Stop recompiling the framework after each commit in PlatformIO builds:
   `generate_version.py` also runs as a `post:` script and adds the build
   metadata and commit to project sources only.
@@ -36,9 +39,11 @@ later removed. Use [README.md](README.md) for current contracts and
 
 ### Removed
 
-- Completed P2-T implementation prompt, queue index and retained-branch audit
-  from maintained docs. The documentation map links their archived resolution
-  and exact-commit verification. Q1 remains open in the hardware ledger.
+- Remove unused internal driver code, redundant Arduino diagnostic helpers
+  and unused test scaffolding.
+- Retire completed prompts, their queue and resolved audits to Git history.
+  The [hardware ledger](docs/SSD1315_HARDWARE_VALIDATION.md) tracks the
+  remaining qualification work.
 
 ## [4.0.3] - 2026-09-12
 
@@ -731,24 +736,23 @@ notes did not correspond to separate published GitHub releases.
 ## [1.0.1] - 2026-02-22
 
 ### Fixed
-- **Critical:** `_flushCol` (`uint8_t`) wrapped to 0 when display width = 128, causing `_flushCol > _flushMaxCol` to never fire and flush to stall — widened to `uint16_t`
-- **Critical:** `(1 << page)` used signed integer shift UB throughout dirty-page bitmask operations — changed to `static_cast<uint8_t>(1u << page)` everywhere
-- `resetActivityTimer(0)` / `touch()` wrote the `tickAutoSleep` sentinel value `0` to `_lastActivityMs`, silently resetting the inactivity timer on every draw call — all write sites now go through `resetActivityTimer()` which guards against writing `0`
-- `drawLine` Cohen-Sutherland clipping loop had no iteration bound — added `clipIter` guard (max 4 iterations, one per clip boundary); degenerate clamped endpoints now abort safely
-- `drawCircle` / `fillCircle` midpoint algorithm used `int16_t` for `err`, `x`, `y` — overflows for radius > ~100 px; promoted to `int32_t`
-- `drawBitmap` `byteWidth` calculated as `int16_t` — overflowed for very wide bitmaps; changed to `int32_t`
-- `getTextWidth` accumulator was `int16_t` — overflowed on long strings; changed to `int32_t` with saturating clamp
-- `_flushStartMs` used `~0u` (UINT32_MAX) as sentinel — replaced with explicit `bool _flushStarted` flag; immune to `millis()` rollover edge case
-- `tickPowerOn` used `_powerOnMs == 0` as sentinel — `millis()` can return `0` at boot; guard now writes `1` instead of `0` in that edge case
-- `_consecutiveFailures` (`uint8_t`) wrapped at 256 back to `0`, falsely triggering READY->DEGRADED transition again on the 257th failure — increment is now saturating at 255
-- `waitFlush` tight loop had no cooperative yield — added `yield()` to feed the FreeRTOS watchdog without using the forbidden `delay()`
-- `flushPageBlocking` was declared as a private method but never implemented — added full implementation (sets address window, sends page in 32-byte chunks)
-- `_flushMinCol` / `_flushMaxCol` unnecessarily widened to `uint16_t` — reverted to `uint8_t`; hardware column addresses are bounded 0–127
+
+- Guarded the inactivity and power-on timers against a zero timestamp and
+  introduced an explicit flush-start flag.
+- Bounded line clipping to four iterations, widened bitmap indexing and
+  saturated text widths at the `int16_t` limit.
+- Saturated the consecutive-failure counter at 255 to prevent wraparound.
+- Added a cooperative yield in `waitFlush()` and implemented the private
+  blocking page transfer in 32-byte chunks.
 
 ### Changed
-- `drawHLine`, `drawVLine`, `fillRect`, `drawChar`, `drawBitmap`, and all three test patterns rewritten to write directly to the framebuffer and call `wakeIfSleeping()` / `markDirty()` once per call instead of once per pixel — eliminates O(n) overhead of `millis()` and `markDirty()` per pixel
-- `drawBitmap` inner column loop hoists the constant page-row base offset (`page × width`) outside the loop, removing a division and multiplication per pixel
-- `drawText` now calls `resetActivityTimer()` and `wakeIfSleeping()` once after drawing the full string instead of per character
+
+- Widened the flush cursor to `uint16_t`, retained 8-bit column bounds and
+  used unsigned shifts for dirty-page masks.
+- Used 32-bit midpoint arithmetic in `drawCircle()` and `fillCircle()`.
+- Reduced per-pixel overhead in line, rectangle, glyph, bitmap and pattern
+  drawing with direct framebuffer writes and grouped dirty marking.
+  `drawText()` updated activity and wake state once per string.
 
 ## [1.0.0] - 2026-01-20
 

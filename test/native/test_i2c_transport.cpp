@@ -54,8 +54,6 @@ void test_init_wire_propagates_begin_failure() {
 }
 
 void test_init_wire_bus_clear_releases_lines_and_bounds_stuck_bus() {
-  gMillisStep = 0;
-  gMicrosStep = 0;
   for (const int stuckPin : {-1, 8, 9}) {
     Wire.reset();
     resetArduinoStubPins();

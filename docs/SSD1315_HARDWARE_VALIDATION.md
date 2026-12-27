@@ -6,8 +6,9 @@ Source revisions, configuration, artifacts, measured outcomes and coverage
 limits identify what each run establishes; the records do not qualify later
 code automatically.
 
-The executable procedure and per-target evidence form live in
-`docs/SSD1315_HIL_RUNBOOK.md`. This ledger records completed observations.
+Use the [HIL runbook](SSD1315_HIL_RUNBOOK.md) for the current procedure and
+per-target evidence form. Command counts below describe the plans used on the
+recorded dates.
 
 ## Recorded Evidence
 
@@ -41,8 +42,9 @@ visual rows remained operator-required.
 The shared-bus scan returned ACKs at `0x3C`, `0x41`, `0x50` and `0x51`.
 Display commands addressed only `0x3C`; those ACKs establish no device identity.
 
-Raw artifacts are local under ignored
-`hil_logs/20260731-pioarduino-55.03.311/`. Accepted runs contain exact
+The original run recorded its artifacts under the ignored directory
+`hil_logs/20260731-pioarduino-55.03.311/`. These files are local to the
+test setup and do not ship with the repository. Accepted runs recorded exact
 argv/metadata, transcripts, JSON/CSV results, parsed identity/configuration,
 health deltas, statistics and operator/validation fragments.
 

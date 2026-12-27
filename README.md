@@ -3,13 +3,17 @@
 [![PlatformIO](https://img.shields.io/badge/PlatformIO-ESP32-orange)](https://platformio.org)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-Hardened I2C driver library for SSD1315 OLED displays on ESP32. The core is framework-neutral and works with Arduino/PlatformIO or ESP-IDF through application-owned I2C callbacks.
+SSD1315 OLED display driver for ESP32-S2 and ESP32-S3. The framework-neutral
+core works with Arduino/PlatformIO and ESP-IDF through an application-owned
+I2C write callback.
 
-This repository targets SSD1315. SSD1306-like panels may work because many commands overlap, but compatibility is not guaranteed unless a separate controller profile and hardware validation are added. `probe()` can prove only address ACK, not controller identity, and ACK-less module wiring makes address-NACK policy board-specific.
+The only supported controller profile is SSD1315. It sends the SSD1315-specific
+`SET_IREF` command. An ACK from `probe()` cannot identify the controller or
+establish SSD1306 compatibility.
 
-Quick Start covers bring-up; Timing and Operation Model describes shared-bus
-integration. The [documentation map](docs/DOCUMENTATION.md) links the platform,
-release, controller-reference and hardware-validation guides.
+Quick Start covers Arduino bring-up. For native integration, see the
+[ESP-IDF guide](docs/IDF_PORT.md). Shared-bus owners can start with
+Timing and Operation Model below.
 
 ## Features
 
@@ -57,7 +61,7 @@ SSD1315::TransportResult myI2cWrite(uint8_t addr, const uint8_t* data,
   if (wire == nullptr) {
     return SSD1315::TransportResult::BusError(-1);
   }
-  if (data == nullptr || len == 0) {
+  if (data == nullptr || len == 0 || len > 128) {
     return SSD1315::TransportResult::BusError(-2);
   }
 #if defined(ARDUINO_ARCH_ESP32)
@@ -151,7 +155,7 @@ void loop() {
 | `i2cTimeoutMs` | uint32_t | 25 | Positive total transport-callback timeout in ms, including adapter-owned lock waiting; an operation or `waitFlush()` deadline may reduce it |
 | `flushTimeoutMs` | uint32_t | 1000 | Total flush timeout in ms, including time between polls; `0` disables this bound |
 | `displayOnDelayMs` | uint32_t | 100 | Post-`DISPLAY_ON` guard; values below 100 ms waive conservative tAF |
-| `clearOnBegin` | bool | true | Blocking compatibility choice: full resync and wake, or initialize off |
+| `clearOnBegin` | bool | true | With a full buffer, true selects resync and wake. Otherwise `begin()` initializes the panel off. |
 | `clearOnRecover` | bool | true | Deprecated compatibility storage; `recover()` always performs full resync and requires full-buffer mode |
 | `inactivitySleepMs` | uint32_t | 0 | Deprecated compatibility storage; core never admits sleep policy |
 | `pageCycleMs` | uint32_t | 0 | Deprecated compatibility storage; core never admits page policy |
@@ -171,10 +175,10 @@ void loop() {
 | `startLine` | uint8_t | 0 | Display start line (`0..height-1`) |
 | `offlineThreshold` | uint8_t | 3 | Diagnostic threshold for `OFFLINE`; zero is clamped to 1 on attach. Never gates I2C admission |
 | `externalBuffer` | uint8_t* | nullptr | External framebuffer (optional) |
-| `externalBufferSizeBytes` | size_t | 0 | Required external framebuffer length |
+| `externalBufferSizeBytes` | size_t | 0 | At least `width * pageBufferPages` for external storage. Must be zero for internal allocation. |
 
-Use `SSD1315::applyPanelProfile(cfg, profile)` before `attach()`/`begin()` when targeting
-a documented 128x64 panel preset. Current presets are:
+To select a 128x64 panel preset, call `SSD1315::applyPanelProfile(cfg, profile)`
+and check the returned `Status` before `attach()` or `begin()`. The presets are
 `GENERIC_128X64_INTERNAL_CHARGE_PUMP`,
 `WISEVISION_X096_2864KSWPG01_H30_INTERNAL_DC_DC`, and
 `WISEVISION_X096_2864KSWPG01_H30_EXTERNAL_VCC`. These are electrical/panel
@@ -214,8 +218,9 @@ cfg.externalBufferSizeBytes = sizeof(oledFramebuffer);
 ```
 
 The driver never takes ownership of `externalBuffer` and will not free it.
-Every successful `attach()`/`begin()` clears the complete selected buffer,
-including caller-owned storage; rejected candidates leave both bindings intact.
+Successful `attach()` clears the selected framebuffer, including caller-owned
+storage. Configuration rejection preserves the previous binding. A later
+transport failure during `begin()` leaves the new binding in place.
 Keep it in static storage or another region whose lifetime exceeds the display
 binding. Alignment beyond normal `uint8_t` alignment is not required by the
 driver. Internal RAM is the most predictable placement on ESP32; PSRAM can be
@@ -236,10 +241,10 @@ cfg.pageBufferPages = 8;  // Full buffer for 128x64
 
 ### Page Buffer Mode
 
-Set `pageBufferPages` to 1 or 2 for minimal RAM usage.
+Use fewer than `height / 8` pages to enable page-buffer mode. For example, on a
+128x64 display, one buffered page uses 128 bytes and two use 256 bytes.
 
-- RAM usage: width x pageBufferPages bytes (128-256 bytes)
-- Use firstPage()/nextPage() to select each RAM window
+- Use `firstPage()` and `nextPage()` to select each RAM window
 - Initialization leaves the panel off; `startResync()` is unsupported
 - The owner iterates and flushes every page while off, then explicitly wakes
 - Drawing coordinates are always ABSOLUTE panel coordinates, in every window.
@@ -256,16 +261,17 @@ Set `pageBufferPages` to 1 or 2 for minimal RAM usage.
   post-admission or in-flush mutation terminates without presenting stale data
 - After a cooperative page flush succeeds, `nextPage()` advances the RAM window
   without I2C. If drawing changed that window during transfer, `nextPage()`
-  keeps it selected for a retry. Calling it earlier queues the legacy flush path
+  keeps it selected for a retry. With a cooperative operation or result pending,
+  `nextPage()` leaves the window in place. Calling it on a fresh window with no
+  pending operation queues a legacy flush
 - Changing `setFlipX()` or starting hardware scroll returns `BUSY` during
   iteration, including a completed window awaiting `nextPage()`. Finish the
   iteration before changing the remap, then restart and rewrite every window
 - Panel invalidation, the first attempted initialization command, stopping an
   active scroll, or discarding pending dirty data ends the iteration. Earlier
   windows cannot certify a complete frame after those transitions
-- Renders entire screen each frame, but only page buffer in RAM
-- Best for static or slowly-changing content
-- clear()/fill() affect only the current buffer window; use firstPage()/nextPage() to cover the full display
+- clear()/fill() affect only the current buffer window. Iterate over all
+  windows to clear or fill the whole panel.
 
 ```cpp
 cfg.pageBufferPages = 1;  // Minimal RAM
@@ -281,11 +287,10 @@ while (st.ok() && display.isPageIterating()) {
   flush.requestId = requestId++;
   st = display.startFlush(flush);    // zero-I2C admission
   if (!st.ok()) break;
-  while (st.ok() || st.inProgress()) {
+  do {
     st = display.pollOperation(millis(), 1, 128);
-    if (!st.inProgress()) break;
-    yield();
-  }
+    if (st.inProgress()) yield();
+  } while (st.inProgress());
   SSD1315::OperationResult flushed;
   const SSD1315::Status take = display.takeOperationResult(flushed);
   st = take.ok() ? flushed.status : take;
@@ -297,13 +302,11 @@ if (st.ok()) {
   SSD1315::OperationOptions wake;
   wake.requestId = requestId++;
   st = display.startWake(wake);      // requires all windows successfully flushed
-  const bool wakeAdmitted = st.ok();
-  while (wakeAdmitted && (st.ok() || st.inProgress())) {
-    st = display.pollOperation(millis(), 1);
-    if (!st.inProgress()) break;
-    yield();
-  }
-  if (wakeAdmitted) {
+  if (st.ok()) {
+    do {
+      st = display.pollOperation(millis(), 1);
+      if (st.inProgress()) yield();
+    } while (st.inProgress());
     SSD1315::OperationResult wakeResult;
     const SSD1315::Status take = display.takeOperationResult(wakeResult);
     st = take.ok() ? wakeResult.status : take;
@@ -320,7 +323,7 @@ owner admits work with `startInitialize()`, `startFlush()`, `startSleep()`,
 setup APIs, then calls
 `pollOperation(nowMs, maxTransactions, byteBudget)`. Admission is zero-I2C.
 `OperationOptions` carries a nonzero request ID that differs from the preceding
-admitted ID, plus an optional absolute, wrap-safe deadline.
+admitted ID, plus an optional absolute deadline at most `INT32_MAX` ms ahead.
 `OperationProgress` exposes phase, transport-outcome effect
 certainty, command-confirmed modeled power, bytes, chunks, and callback count.
 The deadline bounds transport attempts: after a confirmed `DISPLAY_ON`, the
@@ -365,15 +368,17 @@ if (admitted && !st.inProgress()) {
 }
 ```
 
-`pollOperation()` accepts at most eight callback slots per call. A normal shared-
-bus owner should pass `maxTransactions = 1`, guaranteeing at most one transport
+`pollOperation()` accepts 0–8 callback slots per call. Zero evaluates deadlines
+and local phases without I2C. A shared-bus owner normally passes
+`maxTransactions = 1`, guaranteeing at most one transport
 callback and at most one physical bus transaction. An adapter may fail before
 bus access (for example while taking its application-owned lock); OK alone
 confirms a complete bus transaction. Deadline-bearing operations are limited
 to one attempt per poll even if a larger maximum is supplied, so later attempts
-cannot reuse stale caller time. Data is additionally limited by the explicit
-byte budget and `maxWriteBytes - 1`; the control byte is included in the
-transport capacity but excluded from the payload budget.
+cannot reuse stale caller time. A zero or omitted `byteBudget` selects
+`Config::byteBudgetPerTick`. Each data transfer is limited by the remaining
+poll budget and `maxWriteBytes - 1`. The control byte counts toward transport
+capacity only.
 
 For a 128x64 full buffer:
 
@@ -381,8 +386,8 @@ For a 128x64 full buffer:
 | --- | --- | ---: |
 | Initialize off | Any valid capacity | 17 |
 | Full resync | `maxWriteBytes=129`, payload budget 128 | 42: 17 init + 8 x (column, page, data) + display-on |
-| Full resync | Default `maxWriteBytes=65` | 50 |
-| Full resync | One transaction per poll; `P=min(byteBudget,maxWriteBytes-1)`, `N=height/8` | `18 + N*(2 + ceil(width/P))` |
+| Full resync | Default `maxWriteBytes=65` and payload budget 128 | 50 |
+| Full resync | One transaction per poll, `P=min(effective budget,maxWriteBytes-1)`, `N=height/8` | `18 + N*(2 + ceil(width/P))` |
 | Sleep | Any valid capacity | 1 |
 | Wake | Clean, completely populated GDDRAM | 1 plus zero-I2C configured guard |
 | Shutdown | Pump already OFF / internal pump | 1 / 2 |
@@ -427,10 +432,11 @@ budget, remaining dirty bytes, and `maxWriteBytes - 1`.
 | Capacity 65, budget 64+ | Up to 64 payload bytes | Default, conservative adapter |
 | Capacity 129, budget 128 | Up to 128 payload bytes | One full 128-column page data transfer |
 
-`byteBudgetPerTick` must be greater than zero. `pollFlush()` also requires a
-nonzero `byteBudget`; pass `maxInstructions = 0` when the owner wants to query
-progress without issuing I2C. Use `waitFlush()` only when a bounded synchronous
-wait is acceptable for the calling task.
+`byteBudgetPerTick` must be greater than zero. Legacy `pollFlush()` requires a
+nonzero `byteBudget` whenever `maxInstructions > 0`. A call to
+`pollFlush(nowMs, 0, 0)` issues no I2C but can advance the power-on guard
+or consume a completed legacy flush result. Use `getFlushStatus()` for a
+read-only snapshot and `waitFlush()` for a bounded synchronous wait.
 
 Cooperative progress bounds the number and size of attempts; each synchronous
 transport callback may still block for its supplied timeout. `tick()` can also
@@ -452,8 +458,9 @@ any of these bounds expires.
 ### Power-On Timing
 
 The SSD1315 specifies an approximately 100 ms tAF interval after display ON.
-The default `displayOnDelayMs=100` applies that guard non-blocking; during the
-configured interval, legacy flush work is deferred and cooperative flush
+Cooperative owners poll through the default `displayOnDelayMs=100` guard.
+Blocking lifecycle calls that turn the display on wait through it.
+During the configured interval, legacy flush work is deferred and cooperative flush
 admission requires command-confirmed `OFF` or `ON`, excluding `STARTING`.
 An active cooperative wake also retains operation ownership until its guard
 completes and the caller consumes the result. These are current software
@@ -474,23 +481,29 @@ UI page selection and cadence.
 
 ## Partial Updates
 
-The driver tracks dirty regions at page and column granularity:
+Drawing marks the affected columns dirty on each eight-row page. For an
+initialized display using the legacy flush API, request a single job and
+check admission before polling.
 
 ```cpp
-// Draw in a specific area
 display.fillRect(10, 20, 30, 15);
-
-// Flush only the dirty region
-display.requestFlush();  // Automatically flushes only dirty pages
-
-// Or explicitly flush a rectangle
-display.requestFlushRect(10, 20, 30, 15);
+SSD1315::Status st = display.requestFlush();
+if (!st.ok()) {
+  Serial.printf("Flush admission failed: %s\n", st.msg);
+  return;
+}
+// Continue with tick() and check getFlushStatus().lastError as in Quick Start.
 ```
 
-Dirty tracking:
-- Per-page dirty flags (bitmask)
-- Per-page min/max dirty column range
-- Horizontal addressing mode for efficient rectangle updates
+After a direct framebuffer edit, `requestFlushRect(x, y, w, h)` can replace
+`requestFlush()`. It clips the rectangle to the panel, marks the matching
+columns on each affected page and includes any other pending dirty regions.
+A rectangle that misses the panel starts no transfer. For cooperative
+operation, use `markDirtyRect()` followed by `startFlush()`.
+
+The driver uses one inclusive column range per dirty page. Changes to
+separate columns on a page also transfer the bytes between them.
+
 - Failed flushes preserve dirty state for unsent or partially sent pages. A
   later `requestFlush()` retries the affected bytes from the framebuffer.
   An ordinary flush failure, including an ambiguous transport timeout, does
@@ -535,15 +548,11 @@ if (st.ok()) {
   st = take.ok() ? result.status : take;
 }
 // Report st before issuing further control commands.
-
-// Later: stop scrolling. Direct control APIs return BUSY until the cooperative
-// result above has been consumed. Controller RAM must be rewritten afterwards.
-st = display.stopScroll();         // Check st, then explicitly render/flush
 ```
 
-While SSD1315 hardware scroll is active, the driver blocks framebuffer flushes
-with `STATE_ERROR` so normal RAM writes are not issued during scroll mode. On a
-successful `stopScroll()`, the framebuffer is marked dirty; redraw if needed
+While hardware scroll is active, a flush with dirty data returns
+`STATE_ERROR`. To stop an active scroll, call `stopScroll()` and check its
+status. On success, the framebuffer is marked dirty. Redraw if needed
 and flush to restore controller GDDRAM alignment. Starting scroll is rejected
 during page iteration. Stopping active scroll ends any iteration; restart it
 to rewrite every window in page-buffer mode.
@@ -557,11 +566,11 @@ Initialization/resync explicitly commands a full-height area and resets fade,
 zoom, and hardware scroll. `setVerticalScrollArea()` rejects zero rows, an area
 beyond panel height, and `startLine >= scrollRows` before I2C.
 
-The legacy `startHorizontalScroll()` and `startVerticalScroll()` overloads are
-bounded blocking advanced compatibility calls. They perform up to three
-sequential callback invocations with per-callback `i2cTimeoutMs`, but have no
-request ID, operation deadline, or cancellation. Shared-bus owners should use the
-cooperative `...ScrollOperation()` APIs.
+The legacy `startHorizontalScroll()` and `startVerticalScroll()` helpers are
+bounded blocking compatibility calls. They perform up to three sequential
+callback invocations with per-callback `i2cTimeoutMs`. The driver supplies
+the request ID internally. For caller-controlled IDs, deadlines and
+cancellation, use the cooperative `...ScrollOperation()` APIs.
 
 ### Panel Control Dirty State
 
@@ -606,47 +615,35 @@ Restart `firstPage()`, render and flush every page window, then explicitly wake.
 
 ## Command Passthrough
 
-All driver-supported, I2C-applicable SSD1315 write commands are accessible:
+Use the typed controls when possible. For example, `setContrast()` updates
+the cached configuration. A raw write invalidates the cache even when a typed
+helper exists for that command.
 
 ```cpp
-// Single command
-display.sendCommand(SSD1315::cmd::DISPLAY_ALL_ON);
-
-// Command with argument
-display.sendCommand2(SSD1315::cmd::SET_CONTRAST, 0xFF);
-
-// Command list
-uint8_t cmds[] = {0xA6, 0xAF};
-display.sendCommandList(cmds, sizeof(cmds));
+const uint8_t cmds[] = {SSD1315::cmd::SET_CONTRAST, 0xFF};
+SSD1315::Status st = display.sendCommandList(cmds, sizeof(cmds));
+// Check st and controlStateDirty() before deciding how to resynchronize.
 ```
 
-`sendCommandList()` is a bounded blocking convenience API. It accepts at most
-32 command bytes and invokes the callback once, permitting at most one physical
-bus transaction. The complete opaque
-command/argument stream plus control byte must fit `maxWriteBytes`; the driver
-never splits it at an unknown argument boundary.
+`sendCommandList()` is a bounded blocking call. On an idle initialized display
+a zero-length list succeeds without I2C or cache changes. A nonempty list
+accepts up to 32 bytes including arguments. The entire list plus one control
+byte must fit `maxWriteBytes`. The driver sends it in a single callback.
 
 See [CommandTable.h](include/ssd1315/CommandTable.h) for supported write-command
 definitions. Parallel-interface status/read commands are not available through
 this write-only I2C driver.
 Raw command APIs do not validate arbitrary command/argument patterns. Callers
 must use documented SSD1315 command encodings and avoid unsupported bit
-patterns. Every successful raw command invalidates the modeled panel-control
-and power cache because the core cannot infer arbitrary command effects. Run a
-full resync before using operations that require trustworthy modeled panel state.
+patterns. Every successful raw write invalidates the modeled panel controls,
+power and complete GDDRAM baseline. Restore them with a full resync or the
+page-buffer recovery procedure above.
 Address NACK proves the raw command had no effect and retains the model. Data
 NACK, timeout, or bus error is ambiguous and invalidates modeled control, power,
 and the complete-GDDRAM baseline. Direct wake is rejected until resync.
 `SCROLL_RIGHT_ONE_COL` (`0x2C`) and `SCROLL_LEFT_ONE_COL` (`0x2D`)
 are exposed as raw constants only; no high-level helper enforces the datasheet's
 two-frame delay requirement for consecutive content-scroll use.
-
-### Rare / One-Time Procedures
-
-Not applicable: SSD1315 exposes no nonvolatile programming, calibration
-storage, write-cycle endurance, commissioning, or readback/reconciliation
-procedure through this write-only driver. Raw command passthrough is bounded
-advanced access; it does not create a maintenance or NVM API.
 
 ## Error Handling
 
@@ -655,8 +652,8 @@ Primary fallible APIs return `Status`:
 ```cpp
 SSD1315::Status st = display.begin(cfg);
 if (!st.ok()) {
-  Serial.printf("Error: %s (code=%d, detail=%d)\n",
-                st.msg, (int)st.code, st.detail);
+  Serial.printf("Error: %s (code=%d, detail=%ld)\n",
+                st.msg, static_cast<int>(st.code), static_cast<long>(st.detail));
 }
 ```
 
@@ -678,15 +675,15 @@ Error codes:
 - `CANCELLED` - Active operation was explicitly cancelled
 - `CONTROL_STATE_UNKNOWN` - Full resynchronization is required
 - `RESULT_NOT_AVAILABLE` - No unconsumed terminal operation result exists
-- `I2C_NACK_ADDR` - Device not responding
-- `I2C_NACK_DATA` - Data transmission failed
+- `I2C_NACK_ADDR` - Address byte was not acknowledged
+- `I2C_NACK_DATA` - Data byte was not acknowledged
 - `I2C_TIMEOUT` - I2C timeout
-- `I2C_BUS_ERROR` - Arbitration/stuck-bus/other bus-level failure
+- `I2C_BUS_ERROR` - Arbitration, stuck bus or other bus-level failure (`I2C_BUS` is an alias)
 - `TIMEOUT` - Operation timeout
 - `BUFFER_OVERFLOW` - Buffer or transfer size exceeded supported bounds
 - `BUFFER_TOO_SMALL` - Caller-provided buffer is smaller than the documented size
 - `UNSUPPORTED` - Requested operation is not supported in this mode/backend
-- `INTERNAL_ERROR` - Internal invariant failure or impossible callback contract violation
+- `INTERNAL_ERROR` - Internal invariant failure or framebuffer allocation failure
 - `DEVICE_NOT_FOUND` - Definite address NACK from `probe()` after `attach()`
 - `IN_PROGRESS` - Async operation in progress (not an error)
 - `DRIVER_OFFLINE` - Legacy compatibility code; `OFFLINE` is diagnostic-only
@@ -708,18 +705,16 @@ enum class DriverState : uint8_t {
 };
 ```
 
-`DriverState` is a communication diagnostic, not the lifecycle or proof that a
-panel is physically online. State transitions occur only after callback-backed
-tracked work. A cooperative operation publishes health exactly once at its
-terminal result, not from its nested flush. Zero-I2C cancellation, deadline,
-empty-flush completion, and local display-on invariant rejection do not change
-health:
+`DriverState` reports communication health. A cooperative operation records
+at most one health outcome when it finishes, including any nested flush.
+Cancellation, expiry before the first callback, empty flushes and local
+display-on invariant failures leave the counters unchanged.
 
 - Once initialized, a counted success -> `READY`
 - Once initialized, 1 to `offlineThreshold - 1` consecutive failures -> `DEGRADED`
 - Once initialized, failures >= `offlineThreshold` -> `OFFLINE` (including the
   first failure when the threshold is 1)
-- `detach()` or `end()` -> `UNINIT`
+- Successful shutdown, `detach()`, `end()` or a fresh binding -> `UNINIT`
 
 A completed page-window outcome is accounted before a later tracked command
 or operation takes ownership. An older success cannot erase a newer failure
@@ -776,9 +771,8 @@ if (recoveryDue && !admitted &&
 
 ### Notes
 
-- `probe()` is diagnostic-only: does not affect health counters or state
-- `probe()` sends a NOP and checks ACK only. SSD1315 has no useful I2C identity
-  register, so ACK does not prove controller type.
+- `probe()` sends a NOP without changing health counters or state. An address
+  NACK maps to `DEVICE_NOT_FOUND`. Other transport failures retain their codes.
 - `OFFLINE` is diagnostic-only and does not suppress an owner-admitted attempt.
 - `recover()` requires an attached/begun binding and is a blocking compatibility
   facade over the cooperative resync state machine.
@@ -815,18 +809,19 @@ the CLI's display `reset`/`recover` commands do not call this startup helper.
 
 The ESP-IDF example intentionally does not compile the Arduino CLI source. It
 implements the main display bring-up, diagnostics, graphics, flush, scroll,
-and stress paths natively. Both CLIs expose the executable smoke commands in
-the HIL runbook, including `pattern checker`,
+and stress paths natively. Both CLIs support the HIL runbook's functional
+commands, including `pattern checker`,
 `scrollh right 0 7`, `scrollv left 0 7 1`, and `scroll stop`. Full hardware
 validation still requires an operator to observe the display and record the
 target results. Use `tools/run_ssd1315_hil.py` and
 `docs/SSD1315_HIL_RUNBOOK.md` for repeatable HIL device-test logging.
 
-The HIL runner classifies serial responses, records machine-readable evidence,
-and checks firmware/MCU identity, configuration and health counters. Visual
-observations remain operator-owned. Its retries are bounded to selected
-idempotent reads during a duration soak; display writes, explicit device
-failures, resets, and final cleanup failures remain terminal.
+The HIL runner classifies serial responses and records configuration and health
+counters. Match expectations to the fields printed by `version`. For example,
+the Arduino build reports a short Git commit and chip model. Visual observations
+remain operator-owned. During a duration soak, the runner can retry selected
+read-only serial commands after incomplete output. It never retries display
+writes or explicit device failures.
 
 For a reset-and-capture run, pass `--require-startup --startup-wait 0` to
 validate the complete original startup before the first command. The runner
@@ -834,10 +829,11 @@ retains bounded live output and rejects incomplete health/workload records,
 crashes and ambiguous completion before sending another command. A successful
 serial result does not establish visual correctness.
 
+Preview the combined smoke, functional, retention and soak plan without a
+device. Benchmark and Arduino extended checks have separate modes.
+
 ```powershell
 python tools/run_ssd1315_hil.py --dry-run --mode all --soak-ops 10
-python tools/run_ssd1315_hil.py --mode smoke --port <serial-port> `
-  --baud 115200 --out hil_logs --expect-address 0x3C
 ```
 
 See [the HIL runbook](docs/SSD1315_HIL_RUNBOOK.md) for command plans, soak
@@ -864,17 +860,18 @@ keep the examples self-contained:
 
 ## API Reference
 
-This is a compact public-surface index. The generated Doxygen pages from
-`include/ssd1315/` are authoritative for ranges, timing, side effects, return
-codes, ownership, and threading restrictions. `Status.h`, `Config.h`, and
-`CommandTable.h` also expose the documented status, transport, profile, command,
-scroll, and operation enums plus their `toString()` helpers.
+The [driver header](include/ssd1315/SSD1315.h) documents ranges, timing,
+side effects, return codes, ownership and threading. See
+[Status.h](include/ssd1315/Status.h) for transport and diagnostic types,
+[Config.h](include/ssd1315/Config.h) for callbacks and panel presets, and
+[CommandTable.h](include/ssd1315/CommandTable.h) for commands, scroll speeds
+and fade modes.
 
 ### Lifecycle
 
 ```cpp
 Status attach(const Config& config); // Validate/bind/allocate; zero I2C
-void detach();                       // Release local state; zero I2C
+void detach() noexcept;              // Release local state; zero I2C
 bool isAttached() const;
 Status validateConfig(const Config& config) const;
 
@@ -972,11 +969,11 @@ owners use the cooperative scroll-operation admissions listed under Lifecycle.
 Status sendCommand(uint8_t command);
 Status sendCommand2(uint8_t command, uint8_t argument);
 Status sendCommand3(uint8_t command, uint8_t argument1, uint8_t argument2);
-Status sendCommandList(const uint8_t* commands, size_t length); // 1..32 bytes
+Status sendCommandList(const uint8_t* commands, size_t length); // 0..32 bytes
 ```
 
-Raw commands use at most one callback, never split opaque command streams, and
-invalidate modeled panel state as described under Command Passthrough.
+Raw writes use at most one callback. See Command Passthrough for the effects
+on modeled panel state.
 
 ### Deprecated Compatibility Storage And Helpers
 
@@ -1008,13 +1005,14 @@ void clearError();                    // Compatibility alias
 Status waitFlush(uint32_t nowMs, uint32_t timeoutMs = 0);
 ```
 
-`waitFlush()` uses its `nowMs` argument as the exact wait start; zero is a valid
-timestamp, not a sentinel. When configured, `Config::nowMs` supplies subsequent
-samples on the same monotonic timebase. The helper is bounded even if that clock
-stops advancing: it yields cooperatively between polls and returns `TIMEOUT` if
-the time source stalls. It checks the total timeout before each tick and clips
-each transport attempt to the remaining wait budget, so no callback starts at
-or after the wait deadline.
+`waitFlush()` uses the supplied `nowMs` as its start, including zero.
+A zero `timeoutMs` selects `Config::flushTimeoutMs`, falling back to 5,000 ms
+if both are zero. Provide an advancing `Config::nowMs` on the same monotonic
+timebase to enforce an elapsed-time deadline. The helper checks elapsed time
+before each tick and clips each callback timeout to the remaining budget.
+With a missing or stalled clock, transfers can still progress. A finite
+guard returns `TIMEOUT` if neither time nor work advances. The helper yields
+between polls only when a `cooperativeYield` hook is configured.
 
 ### Page Buffer Mode
 
@@ -1047,9 +1045,9 @@ Status clearDirtyIfIdle();            // Preserves active/failed retry state
 bool isDirty() const;
 ```
 
-Direct mutable-buffer access does not mark data dirty automatically. Call a
-dirty-marking helper after mutation; use `clearDirtyIfIdle()` unless explicitly
-discarding retained retry data.
+After a direct framebuffer edit, call a dirty-marking helper so the next flush
+includes the affected bytes. Clearing dirty flags discards pending updates.
+Use `clearDirtyIfIdle()` to protect active transfers and retained retry data.
 
 ## Threading Model
 
@@ -1082,11 +1080,11 @@ diagnostic scan's separate timeout bounds.
 
 ## Building
 
-Arduino environments are pinned to immutable pioarduino `55.03.311`, which
+The two normal Arduino environments pin pioarduino `55.03.311`, which
 provides Arduino-ESP32 3.3.11 and ESP-IDF libraries 5.5.5. The ESP32-S3
 environment uses the exact `esp32-s3-devkitc1-n16r8` board definition (16 MB
 flash, 8 MB octal PSRAM). `compat_pioarduino_54_s3` is a build-only regression
-environment for the previously qualified `54.03.20` stack; it is not used for
+environment for the earlier `54.03.20` stack. It is not used for
 normal builds or HIL. The ESP-IDF component manifest supports `>=5.3.0,<6.0.0`;
 CI defines native-example builds for S2/S3 with v5.3.5 and v5.5.5.
 An Arduino build uses bundled ESP-IDF libraries; it does not validate the
@@ -1134,8 +1132,8 @@ python tools/check_core_timing_guard.py
 python tools/check_cli_contract.py
 python tools/check_idf_example_contract.py
 python scripts/generate_version.py check
-python tools/test_hil_runner_parser.py
-python tools/test_package_contents.py
+python -B tools/test_hil_runner_parser.py
+python -B tools/test_package_contents.py
 python tools/run_ssd1315_hil.py --dry-run --mode all --soak-ops 10
 .\scripts\pio.cmd test -e native
 .\scripts\pio.cmd run -e esp32s3dev
@@ -1144,7 +1142,8 @@ python tools/run_ssd1315_hil.py --dry-run --mode all --soak-ops 10
 .\scripts\pio.cmd pkg pack
 python tools/check_package_contents.py
 doxygen Doxyfile
-tar -tf SSD1315-<version>.tar.gz
+$version = (Get-Content -Raw library.json | ConvertFrom-Json).version
+tar -tf "SSD1315-$version.tar.gz"
 ```
 
 Remove the generated package tarball after local validation unless you are
@@ -1187,12 +1186,7 @@ profile. The following limits are part of the current API:
 | Page-buffer recovery | `startResync()` and `recover()` require a full framebuffer. With a page buffer, initialize off, render/flush every window, then explicitly wake. |
 | Module wiring | Select power, COM pins, remap and IREF for the actual module. Profiles do not discover wiring or controller identity. |
 
-Total flush timeouts, the display-on guard, and conservative invalidation after
-raw commands are intentional current policies. Changing them or consolidating
-compatibility APIs is separate design work, not a prerequisite to use the
-implemented driver.
-
-Serial hardware-in-the-loop evidence (ESP32-S3, address `0x3C`) is recorded in
+Serial hardware-in-the-loop evidence for ESP32-S3 and ESP32-S2 is recorded in
 [docs/SSD1315_HARDWARE_VALIDATION.md](docs/SSD1315_HARDWARE_VALIDATION.md).
 Those dated Arduino diagnostic runs record serial-reported command completion
 for their exact source and setup; they do not qualify later revisions, native
@@ -1217,7 +1211,3 @@ remain open before field-grade qualification. Use
 ## License
 
 MIT License. See [LICENSE](LICENSE) for details.
-
-## Contributing
-
-See [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines.

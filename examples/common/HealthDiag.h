@@ -32,35 +32,6 @@ inline const char* stateToString(SSD1315::DriverState state) {
 }
 
 /**
- * @brief Convert Err enum to human-readable string.
- */
-inline const char* errToString(SSD1315::Err err) {
-  switch (err) {
-    case SSD1315::Err::OK:                return "OK";
-    case SSD1315::Err::INVALID_CONFIG:    return "INVALID_CONFIG";
-    case SSD1315::Err::INVALID_DIMENSIONS: return "INVALID_DIMENSIONS";
-    case SSD1315::Err::INVALID_PAGE_COUNT: return "INVALID_PAGE_COUNT";
-    case SSD1315::Err::NOT_INITIALIZED:   return "NOT_INITIALIZED";
-    case SSD1315::Err::STATE_ERROR:       return "STATE_ERROR";
-    case SSD1315::Err::BUSY:              return "BUSY";
-    case SSD1315::Err::PANEL_NOT_READY:   return "PANEL_NOT_READY";
-    case SSD1315::Err::I2C_NACK_ADDR:     return "I2C_NACK_ADDR";
-    case SSD1315::Err::I2C_NACK_DATA:     return "I2C_NACK_DATA";
-    case SSD1315::Err::I2C_TIMEOUT:       return "I2C_TIMEOUT";
-    case SSD1315::Err::I2C_BUS_ERROR:     return "I2C_BUS_ERROR";
-    case SSD1315::Err::TIMEOUT:           return "TIMEOUT";
-    case SSD1315::Err::BUFFER_OVERFLOW:   return "BUFFER_OVERFLOW";
-    case SSD1315::Err::UNSUPPORTED:       return "UNSUPPORTED";
-    case SSD1315::Err::INTERNAL_ERROR:    return "INTERNAL_ERROR";
-    case SSD1315::Err::DEVICE_NOT_FOUND:  return "DEVICE_NOT_FOUND";
-    case SSD1315::Err::IN_PROGRESS:       return "IN_PROGRESS";
-    case SSD1315::Err::BUFFER_TOO_SMALL:  return "BUFFER_TOO_SMALL";
-    case SSD1315::Err::DRIVER_OFFLINE:    return "DRIVER_OFFLINE";
-    default:                               return "UNKNOWN";
-  }
-}
-
-/**
  * @brief Get state color indicator for terminal output.
  * @return ANSI color code string (green/yellow/red/gray)
  */
@@ -142,7 +113,7 @@ inline void printHealthVerbose(SSD1315::SSD1315& display) {
     SSD1315::Status controlErr = display.controlStateError();
     LOGI("  Control state error: %s%s%s detail=%ld msg=%s",
          LOG_COLOR_RED,
-         errToString(controlErr.code),
+         SSD1315::toString(controlErr.code),
          colorReset(),
          (long)controlErr.detail,
          controlErr.msg ? controlErr.msg : "(null)");
@@ -184,7 +155,7 @@ inline void printHealthVerbose(SSD1315::SSD1315& display) {
   if (lastErr.ok()) {
     LOGI("  Last error: %snone%s", LOG_COLOR_GREEN, colorReset());
   } else {
-    LOGI("  Code: %s%s%s", LOG_COLOR_RED, errToString(lastErr.code), colorReset());
+    LOGI("  Code: %s%s%s", LOG_COLOR_RED, SSD1315::toString(lastErr.code), colorReset());
     LOGI("  Detail: %ld", (long)lastErr.detail);
     LOGI("  Message: %s", lastErr.msg ? lastErr.msg : "(null)");
   }
@@ -199,14 +170,12 @@ struct HealthSnapshot {
   uint8_t consecutiveFailures;
   uint32_t totalSuccess;
   uint32_t totalFailures;
-  uint32_t timestamp;
   
   void capture(SSD1315::SSD1315& display) {
     state = display.state();
     consecutiveFailures = display.consecutiveFailures();
     totalSuccess = display.totalSuccess();
     totalFailures = display.totalFailures();
-    timestamp = millis();
   }
 };
 
@@ -267,13 +236,12 @@ class HealthMonitor {
 public:
   /**
    * @brief Initialize monitor with logging interval.
-   * @param intervalMs How often to log (0 = only on change)
+   * @param intervalMs Periodic report interval in ms (0 = state transitions only)
    */
   void begin(uint32_t intervalMs = 1000) {
     _intervalMs = intervalMs;
     _lastLogMs = 0;
     _lastState = SSD1315::DriverState::UNINIT;
-    _lastConsecFail = 0;
   }
   
   /**
@@ -282,30 +250,19 @@ public:
    * @param forceLog If true, always log even if no change
    */
   void tick(SSD1315::SSD1315& display, bool forceLog = false) {
-    uint32_t now = millis();
-    SSD1315::DriverState currentState = display.state();
-    uint8_t currentFail = display.consecutiveFailures();
-    
-    bool stateChanged = (currentState != _lastState);
-    bool failChanged = (currentFail != _lastConsecFail);
-    bool intervalElapsed = (_intervalMs > 0 && (now - _lastLogMs >= _intervalMs));
-    
-    if (stateChanged || failChanged || intervalElapsed || forceLog) {
-      if (stateChanged) {
-        LOGI("[HEALTH] State transition: %s%s%s -> %s%s%s",
-             stateColor(_lastState), stateToString(_lastState), colorReset(),
-             stateColor(currentState), stateToString(currentState), colorReset());
-      }
-      
-      if (intervalElapsed || forceLog) {
-        printHealthOneLine(display);
-        // Restart the interval only when a periodic line was actually printed.
-        // Resetting it on state/failure churn starved the periodic report.
-        _lastLogMs = now;
-      }
-
+    const uint32_t now = millis();
+    const SSD1315::DriverState currentState = display.state();
+    if (currentState != _lastState) {
+      LOGI("[HEALTH] State transition: %s%s%s -> %s%s%s",
+           stateColor(_lastState), stateToString(_lastState), colorReset(),
+           stateColor(currentState), stateToString(currentState), colorReset());
       _lastState = currentState;
-      _lastConsecFail = currentFail;
+    }
+
+    // State changes must not postpone periodic reports.
+    if (forceLog || (_intervalMs > 0 && now - _lastLogMs >= _intervalMs)) {
+      printHealthOneLine(display);
+      _lastLogMs = now;
     }
   }
   
@@ -313,7 +270,6 @@ private:
   uint32_t _intervalMs = 1000;
   uint32_t _lastLogMs = 0;
   SSD1315::DriverState _lastState = SSD1315::DriverState::UNINIT;
-  uint8_t _lastConsecFail = 0;
 };
 
 }  // namespace diag

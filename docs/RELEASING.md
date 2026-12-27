@@ -1,7 +1,8 @@
 # Releasing SSD1315
 
-`library.json` is the version source of truth. Never move or reuse an existing
-tag, and never tag a commit until that exact commit has a successful `CI` run.
+`library.json` is the version source of truth. Never move a published tag.
+Check CI for every commit pushed for the release, including the exact commit
+to tag. Publish only after the tag's own CI run passes.
 On Windows, use the repository PlatformIO wrapper shown below. Install Doxygen
 and Graphviz for the strict API documentation build. Use an authenticated GitHub
 CLI (`gh`) to inspect CI. Run these commands from the repository root and stop
@@ -71,10 +72,10 @@ builds do not substitute for it. Local native builds use the
 
 ## Commit And Verify CI
 
-Review the diff before committing, then stage only the prepared release files
-or hunks. The example below lists the version/changelog files; add other owned
-release changes explicitly if needed. The message follows Conventional Commits
-and names the version from `library.json`:
+Review the diff and stage only release changes. The example assumes a single
+release commit. For a multi-commit release, also check the CI runs for each
+earlier release commit by SHA. Record the URL, cause and fixing commit for
+each failed run.
 
 ```powershell
 git add -- library.json include/ssd1315/Version.h idf_component.yml Doxyfile CHANGELOG.md
@@ -98,9 +99,7 @@ if (-not $runId) { throw "CI run for $releaseSha did not appear within two minut
 gh run watch $runId --exit-status
 if ($LASTEXITCODE -ne 0) { throw "Release CI did not pass" }
 
-$releaseSha = git rev-parse HEAD
-$run = gh run list --workflow CI --branch main --commit $releaseSha --limit 1 `
-  --json headSha,status,conclusion,url | ConvertFrom-Json | Select-Object -First 1
+$run = gh run view $runId --json headSha,status,conclusion,url | ConvertFrom-Json
 if ($null -eq $run -or $run.headSha -ne $releaseSha -or
     $run.status -ne "completed" -or $run.conclusion -ne "success") {
   throw "The exact release commit does not have a successful CI run"
@@ -129,18 +128,29 @@ if ($LASTEXITCODE -ne 0) { throw "Tag push failed" }
 
 $tagRunId = $null
 for ($attempt = 0; $attempt -lt 24 -and -not $tagRunId; $attempt++) {
-  $tagRunId = gh run list --workflow CI --branch $releaseTag --event push `
+  $tagRunId = gh run list --workflow CI --branch $releaseTag --event push --commit $releaseSha `
     --limit 1 --json databaseId --jq '.[0].databaseId'
   if (-not $tagRunId) { Start-Sleep -Seconds 5 }
 }
 if (-not $tagRunId) { throw "Tag CI run for $releaseTag did not appear within two minutes" }
 gh run watch $tagRunId --exit-status
 if ($LASTEXITCODE -ne 0) { throw "Tag CI did not pass" }
-
-Start-Process "https://github.com/janhavelka/SSD1315/releases/new?tag=$releaseTag"
+$tagRun = gh run view $tagRunId --json headSha,status,conclusion,url | ConvertFrom-Json
+if ($null -eq $tagRun -or $tagRun.headSha -ne $releaseSha -or
+    $tagRun.status -ne "completed" -or $tagRun.conclusion -ne "success") {
+  throw "Tag CI has not passed on the verified release commit"
+}
+$tagRun | Format-List
 ```
 
-On GitHub, select the existing tag, use the tag as the release title, paste the
+If tag CI fails before publication, stop publication, fix the cause on
+`main`, push and verify the new commit. Confirm the tag still points to the
+failed commit and remains unpublished before moving it to the verified fix.
+Repeat the tag CI check with the new SHA. Never force-push a branch or move
+a published release tag.
+
+On the [GitHub release page](https://github.com/janhavelka/SSD1315/releases/new),
+select the existing tag, use the tag as the release title, paste the
 matching changelog section, mark the release as Latest, and publish it. The
 validated `SSD1315-<version>.tar.gz` package may be attached if a PlatformIO
 package artifact is desired; otherwise GitHub's source archives are sufficient.
@@ -154,7 +164,8 @@ starting point can skip the intended interval. Use the CLI publication command
 below instead of the browser publication step when choosing generated notes.
 
 ```powershell
-$previousTag = git describe --tags --abbrev=0 "$releaseTag^"
+$previousTag = git describe --tags --abbrev=0 "${releaseTag}^"
+if ($LASTEXITCODE -ne 0) { throw "Previous tag lookup failed" }
 gh release create $releaseTag --verify-tag --title $releaseTag `
   --notes-start-tag $previousTag --generate-notes
 ```

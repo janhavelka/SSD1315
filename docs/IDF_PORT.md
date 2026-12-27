@@ -5,11 +5,11 @@ It does not include the Arduino bring-up CLI and does not provide Arduino
 compatibility facades. It is a bring-up diagnostic, not a production shared-bus
 template.
 
-The component manifest requires ESP-IDF `>=5.3.0,<6.0.0`. CI defines native
-example builds for ESP32-S2 and ESP32-S3 on IDF v5.3.5 and v5.5.5. The example defaults
-are SDA GPIO8, SCL GPIO9, address `0x3C`, 400 kHz, and a 50 ms
-`Config::i2cTimeoutMs` callback budget;
-they are bring-up values to replace for the target board and bus owner.
+The component manifest requires ESP-IDF `>=5.3.0,<6.0.0`. CI builds the
+native example for ESP32-S2 and ESP32-S3 on IDF v5.3.5 and v5.5.5.
+The example defaults to SDA GPIO8, SCL GPIO9, address `0x3C`, 400 kHz
+and a 50 ms `Config::i2cTimeoutMs` callback budget. Adapt these values to
+the target board and bus owner.
 
 Native boundaries:
 
@@ -44,8 +44,13 @@ Implementation notes:
 - `examples/espidf_basic/components/SSD1315/CMakeLists.txt` gives the local
   example a stable `SSD1315` component name inside CI containers, independent of
   the checkout directory name.
-- `examples/espidf_basic/main/main.cpp` owns the native fixed-buffer display
-  CLI and directly implements the validation commands.
+- `examples/espidf_basic/main/main.cpp` implements the native fixed-buffer
+  CLI. Use the smoke, functional, retention and soak plans in the
+  [HIL runbook](SSD1315_HIL_RUNBOOK.md). The benchmark and Arduino extended
+  plans require the Arduino CLI.
+- Native CMake builds use the version in the checked-in generated header.
+  The PlatformIO metadata script does not run here. Record the source SHA
+  separately when the `version` command reports an unknown commit.
 - Required command names, help text and native boundaries are checked
   structurally by `tools/check_idf_example_contract.py` and
   `tools/check_cli_contract.py`. These checks do not execute the CLI or prove

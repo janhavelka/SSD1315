@@ -1,49 +1,9 @@
 /**
  * @file main.cpp
- * @brief Example 01: Unified Basic Bringup CLI
+ * @brief Arduino bring-up CLI for an ESP32-S2 or ESP32-S3 with a 128x64 SSD1315.
  *
- * This example demonstrates:
- * - Verbose health state monitoring
- * - Driver state transitions (UNINIT -> READY -> DEGRADED -> OFFLINE)
- * - Health counter behavior
- * - probe() vs recover() semantics
- * - Stress testing with rapid I2C operations
- * - Simulated device disconnection scenarios
- *
- * Serial Commands:
- *   help           - Show command list
- *   health         - Print verbose health diagnostics
- *   brief          - Print one-line health summary
- *   probe          - Run probe() (no tracking)
- *   recover        - Run software recover() (with tracking; no RES# toggle)
- *   stress [n]     - Run n rapid setContrast operations (default when omitted)
- *   soakstep <n>   - Run n mixed operations with one compact result record
- *   flushstress [n]- Run n flush operations (default when omitted)
- *   burst [n]      - Burst n commands as fast as possible (default when omitted)
- *   simerr         - Simulate error (invalid contrast cmd)
- *   threshold <n>  - Show current threshold (read-only)
- *   counters       - Show raw counter values
- *   telemetry      - Print heap, reset reason, uptime, and loop heartbeat
- *   monitor [ms]   - Set health monitor interval (no arg = show current)
- *   contrast [v]   - Set contrast 1..255 (no arg = show current)
- *   invert [0|1]   - Set/get invert mode
- *   flipx [0|1]    - Set/get horizontal flip
- *   flipy [0|1]    - Set/get vertical flip
- *   display off/on - Display-off/on diagnostic alias
- *   sleep [0|1]    - Set/get sleep mode
- *   allon [0|1]    - Set/get all-pixels-on mode
- *   zoom [0|1]     - Set/get zoom mode
- *   fade ...       - Set/get fade/blink mode
- *   scrollh/...    - Hardware scroll commands (`scroll stop` stops motion)
- *   pattern ...    - Pattern fill commands
- *   line/rect/...  - Graphics primitive commands
- *   demo [n]       - Run n demo loops (default when omitted)
- *   featuretest    - Alias of selftest
- *   text <msg>     - Draw text and flush
- *   clear          - Clear display
- *   reset          - Software reinitialize display; does not toggle RES#
- *
- * Hardware: ESP32-S2 or ESP32-S3 with SSD1315 128x64 OLED
+ * Enter help or ? over serial at 115200 baud for the available diagnostic,
+ * drawing, health monitoring and stress commands.
  */
 
 #include <cstdlib>
@@ -87,13 +47,6 @@ diag::HealthMonitor healthMonitor;
 bool monitorEnabled = false;
 uint32_t monitorIntervalMs = 0;
 
-// Stress test state
-bool stressRunning = false;
-uint32_t stressCount = 0;
-uint32_t stressRemaining = 0;
-uint32_t stressSuccessCount = 0;
-uint32_t stressFailCount = 0;
-uint32_t stressStartMs = 0;
 bool verboseMode = false;
 uint32_t gLoopHeartbeat = 0;
 uint32_t gLastLoopMs = 0;
@@ -202,10 +155,6 @@ const char* goodIfNonZeroColor(uint32_t value) {
   return (value > 0U) ? LOG_COLOR_GREEN : LOG_COLOR_YELLOW;
 }
 
-const char* goodIfTrueColor(bool value) {
-  return value ? LOG_COLOR_GREEN : LOG_COLOR_RED;
-}
-
 const char* onOffColor(bool enabled) {
   return enabled ? LOG_COLOR_GREEN : LOG_COLOR_RESET;
 }
@@ -214,15 +163,11 @@ const char* skipCountColor(uint32_t value) {
   return (value > 0U) ? LOG_COLOR_YELLOW : LOG_COLOR_RESET;
 }
 
-const char* stateColor(SSD1315::DriverState state) {
-  return diag::stateColor(state);
-}
-
 void printStatusResult(const char* op, const SSD1315::Status& st) {
   LOGI("%s: %s%s%s",
        op,
        LOG_COLOR_RESULT(st.ok()),
-       st.ok() ? "OK" : diag::errToString(st.code),
+       SSD1315::toString(st.code),
        LOG_COLOR_RESET);
   if (!st.ok()) {
     LOGI("  detail=%ld msg=%s", static_cast<long>(st.detail), st.msg ? st.msg : "(null)");
@@ -544,17 +489,17 @@ void printVersionInfo() {
 }
 
 /**
- * @brief Print raw counter values without formatting.
+ * @brief Print driver state, health counters and the last error.
  */
 void printRawCounters() {
   LOGI("Raw Health Counters:");
   LOGI("  state()              = %d (%s%s%s)",
        static_cast<int>(display.state()),
-       stateColor(display.state()),
+       diag::stateColor(display.state()),
        diag::stateToString(display.state()),
        LOG_COLOR_RESET);
   LOGI("  isOnline()           = %s%s%s",
-       goodIfTrueColor(display.isOnline()),
+       diag::boolColor(display.isOnline()),
        display.isOnline() ? "true" : "false",
        LOG_COLOR_RESET);
   LOGI("  consecutiveFailures()= %s%u%s",
@@ -576,7 +521,7 @@ void printRawCounters() {
   LOGI("  lastError().code     = %d (%s%s%s)",
        static_cast<int>(err.code),
        LOG_COLOR_RESULT(err.ok()),
-       diag::errToString(err.code),
+       SSD1315::toString(err.code),
        LOG_COLOR_RESET);
   LOGI("  lastError().detail   = %ld", (long)err.detail);
   LOGI("  lastError().msg      = \"%s\"", err.msg ? err.msg : "(null)");
@@ -625,7 +570,7 @@ void runProbe() {
        st.ok() ? "OK" : "FAILED",
        LOG_COLOR_RESET,
        static_cast<int>(st.code),
-       diag::errToString(st.code));
+       SSD1315::toString(st.code));
   if (!st.ok()) {
     LOGI("  Message: %s", st.msg);
     LOGI("  Detail: %ld", (long)st.detail);
@@ -667,7 +612,7 @@ void runRecover() {
        st.ok() ? "OK" : "FAILED",
        LOG_COLOR_RESET,
        static_cast<int>(st.code),
-       diag::errToString(st.code));
+       SSD1315::toString(st.code));
   if (!st.ok()) {
     LOGI("  Message: %s", st.msg);
     LOGI("  Detail: %ld", (long)st.detail);
@@ -718,7 +663,7 @@ void runContrastStress(uint32_t count) {
         hasFailure = true;
       }
       lastFailure = st;
-      LOGD("  Iteration %lu failed: %s", (unsigned long)i, diag::errToString(st.code));
+      LOGD("  Iteration %lu failed: %s", (unsigned long)i, SSD1315::toString(st.code));
     }
     
     // Log progress every 100 iterations
@@ -747,12 +692,12 @@ void runContrastStress(uint32_t count) {
   }
   if (hasFailure) {
     LOGI("First failure: code=%s detail=%ld msg=%s",
-         diag::errToString(firstFailure.code),
+         SSD1315::toString(firstFailure.code),
          static_cast<long>(firstFailure.detail),
          firstFailure.msg ? firstFailure.msg : "");
     if (failCount > 1) {
       LOGI("Last failure: code=%s detail=%ld msg=%s",
-           diag::errToString(lastFailure.code),
+           SSD1315::toString(lastFailure.code),
            static_cast<long>(lastFailure.detail),
            lastFailure.msg ? lastFailure.msg : "");
     }
@@ -792,7 +737,7 @@ void runFlushStress(uint32_t count) {
       successCount++;
     } else {
       failCount++;
-      LOGD("  Flush %lu failed: %s", (unsigned long)(i + 1), diag::errToString(st.code));
+      LOGD("  Flush %lu failed: %s", (unsigned long)(i + 1), SSD1315::toString(st.code));
     }
     
     // Log progress every 10 flushes
@@ -897,7 +842,7 @@ void runBurstTest(uint32_t count) {
 }
 
 /**
- * @brief Run mixed-operation stress test (closest equivalent to RV3032 stress_mix).
+ * @brief Run a mixed-operation display stress test.
  * @param count Number of bounded operations to execute.
  * @param compact When true, emit one machine-verifiable result line only.
  */
@@ -957,7 +902,7 @@ void runStressMix(uint32_t count, bool compact = false) {
     } else {
       ops[op].fail++;
       if (verboseMode && !compact) {
-        LOGI("  [%lu] %s failed: %s", (unsigned long)i, ops[op].name, diag::errToString(st.code));
+        LOGI("  [%lu] %s failed: %s", (unsigned long)i, ops[op].name, SSD1315::toString(st.code));
       }
     }
   }
@@ -1063,73 +1008,73 @@ void runSelfTest() {
          skipCountColor(stats.skip), (unsigned long)stats.skip, LOG_COLOR_RESET);
     return;
   }
-  reportCheck("probe responds", st.ok(), st.ok() ? "" : diag::errToString(st.code));
+  reportCheck("probe responds", st.ok(), st.ok() ? "" : SSD1315::toString(st.code));
   const bool probeNoTrack = display.totalSuccess() == succBefore &&
                             display.totalFailures() == failBefore &&
                             display.consecutiveFailures() == consBefore;
   reportCheck("probe no-health-side-effects", probeNoTrack, "");
 
   st = display.setContrast(0x80);
-  reportCheck("setContrast", st.ok(), st.ok() ? "" : diag::errToString(st.code));
+  reportCheck("setContrast", st.ok(), st.ok() ? "" : SSD1315::toString(st.code));
 
   st = display.setInvert(true);
-  reportCheck("setInvert(true)", st.ok(), st.ok() ? "" : diag::errToString(st.code));
+  reportCheck("setInvert(true)", st.ok(), st.ok() ? "" : SSD1315::toString(st.code));
   st = display.setInvert(false);
-  reportCheck("setInvert(false)", st.ok(), st.ok() ? "" : diag::errToString(st.code));
+  reportCheck("setInvert(false)", st.ok(), st.ok() ? "" : SSD1315::toString(st.code));
   if (st.ok()) {
     gInvertEnabled = false;
   }
 
   st = setFlipXAndFlush(false);
-  reportCheck("setFlipX(false)+flush", st.ok(), st.ok() ? "" : diag::errToString(st.code));
+  reportCheck("setFlipX(false)+flush", st.ok(), st.ok() ? "" : SSD1315::toString(st.code));
   st = display.setFlipY(false);
-  reportCheck("setFlipY(false)", st.ok(), st.ok() ? "" : diag::errToString(st.code));
+  reportCheck("setFlipY(false)", st.ok(), st.ok() ? "" : SSD1315::toString(st.code));
   if (st.ok()) {
     gFlipYEnabled = false;
   }
 
   st = display.setSleep(false);
-  reportCheck("setSleep(false)", st.ok(), st.ok() ? "" : diag::errToString(st.code));
+  reportCheck("setSleep(false)", st.ok(), st.ok() ? "" : SSD1315::toString(st.code));
   if (st.ok()) {
     gSleepEnabled = false;
   }
 
   st = display.setAllPixelsOn(false);
-  reportCheck("setAllPixelsOn(false)", st.ok(), st.ok() ? "" : diag::errToString(st.code));
+  reportCheck("setAllPixelsOn(false)", st.ok(), st.ok() ? "" : SSD1315::toString(st.code));
   if (st.ok()) {
     gAllPixelsOn = false;
   }
 
   st = display.setZoom(false);
-  reportCheck("setZoom(false)", st.ok(), st.ok() ? "" : diag::errToString(st.code));
+  reportCheck("setZoom(false)", st.ok(), st.ok() ? "" : SSD1315::toString(st.code));
   if (st.ok()) {
     gZoomEnabled = false;
   }
 
   st = display.setFadeMode(SSD1315::FadeMode::OFF, 0);
-  reportCheck("setFadeMode(off)", st.ok(), st.ok() ? "" : diag::errToString(st.code));
+  reportCheck("setFadeMode(off)", st.ok(), st.ok() ? "" : SSD1315::toString(st.code));
   if (st.ok()) {
     gFadeMode = SSD1315::FadeMode::OFF;
     gFadeInterval = 0;
   }
 
   st = display.setVerticalScrollArea(0, pins::OLED_HEIGHT);
-  reportCheck("setVerticalScrollArea", st.ok(), st.ok() ? "" : diag::errToString(st.code));
+  reportCheck("setVerticalScrollArea", st.ok(), st.ok() ? "" : SSD1315::toString(st.code));
 
   st = display.startHorizontalScroll(false, 0, 7, SSD1315::ScrollSpeed::FRAMES_5);
-  reportCheck("startHorizontalScroll", st.ok(), st.ok() ? "" : diag::errToString(st.code));
+  reportCheck("startHorizontalScroll", st.ok(), st.ok() ? "" : SSD1315::toString(st.code));
   if (st.ok()) {
     delay(20);
     st = display.stopScroll();
-    reportCheck("stopScroll(h)", st.ok(), st.ok() ? "" : diag::errToString(st.code));
+    reportCheck("stopScroll(h)", st.ok(), st.ok() ? "" : SSD1315::toString(st.code));
   }
 
   st = display.startVerticalScroll(true, 0, 7, SSD1315::ScrollSpeed::FRAMES_5, 1);
-  reportCheck("startVerticalScroll", st.ok(), st.ok() ? "" : diag::errToString(st.code));
+  reportCheck("startVerticalScroll", st.ok(), st.ok() ? "" : SSD1315::toString(st.code));
   if (st.ok()) {
     delay(20);
     st = display.stopScroll();
-    reportCheck("stopScroll(v)", st.ok(), st.ok() ? "" : diag::errToString(st.code));
+    reportCheck("stopScroll(v)", st.ok(), st.ok() ? "" : SSD1315::toString(st.code));
   }
 
   display.clear();
@@ -1138,19 +1083,19 @@ void runSelfTest() {
   display.drawCircle(64, 32, 15, true);
   display.drawText(0, 54, "selftest");
   st = flushBlocking();
-  reportCheck("draw+flush", st.ok(), st.ok() ? "" : diag::errToString(st.code));
+  reportCheck("draw+flush", st.ok(), st.ok() ? "" : SSD1315::toString(st.code));
 
   st = display.requestFlushRect(0, 0, 32, 16);
   if (st.ok()) {
     st = display.waitFlush(millis());
   }
-  reportCheck("flushRect", st.ok(), st.ok() ? "" : diag::errToString(st.code));
+  reportCheck("flushRect", st.ok(), st.ok() ? "" : SSD1315::toString(st.code));
 
   st = display.recover();
   if (st.ok()) {
     gScrollActive = false;
   }
-  reportCheck("recover", st.ok(), st.ok() ? "" : diag::errToString(st.code));
+  reportCheck("recover", st.ok(), st.ok() ? "" : SSD1315::toString(st.code));
   reportCheck("isOnline", display.isOnline(), "");
 
   LOGI("Selftest result: pass=%s%lu%s fail=%s%lu%s skip=%s%lu%s",
@@ -1192,7 +1137,7 @@ void setup() {
   // Capture health BEFORE begin
   LOGI("Health BEFORE begin():");
   LOGI("  state() = %s%s%s",
-       stateColor(display.state()),
+       diag::stateColor(display.state()),
        diag::stateToString(display.state()),
        LOG_COLOR_RESET);
   LOGI("  totalSuccess = %lu", (unsigned long)display.totalSuccess());
@@ -1327,7 +1272,7 @@ void loop() {
            log_bool_str(settings.hasExternalBuffer),
            log_bool_str(settings.ownsBuffer));
       LOGI("  initialized=%s%s%s sleeping=%s%s%s flushing=%s%s%s pageIterating=%s%s%s dirty=%s%s%s controlDirty=%s%s%s",
-           goodIfTrueColor(display.isInitialized()),
+           diag::boolColor(display.isInitialized()),
            log_bool_str(display.isInitialized()),
            LOG_COLOR_RESET,
            onOffColor(display.isSleeping()),
@@ -1348,7 +1293,7 @@ void loop() {
       if (display.controlStateDirty()) {
         const SSD1315::Status controlErr = display.controlStateError();
         LOGI("  controlStateError=%s detail=%ld msg=%s",
-             diag::errToString(controlErr.code),
+             SSD1315::toString(controlErr.code),
              static_cast<long>(controlErr.detail),
              controlErr.msg ? controlErr.msg : "");
       }
@@ -1380,7 +1325,7 @@ void loop() {
            display.consecutiveFailures(),
            LOG_COLOR_RESET);
       LOGI("State: %s%s%s",
-           stateColor(display.state()),
+           diag::stateColor(display.state()),
            diag::stateToString(display.state()),
            LOG_COLOR_RESET);
 
@@ -1409,7 +1354,7 @@ void loop() {
       if (display.controlStateDirty()) {
         const SSD1315::Status controlErr = display.controlStateError();
         LOGI("controlStateError=%s detail=%ld msg=%s",
-             diag::errToString(controlErr.code),
+             SSD1315::toString(controlErr.code),
              static_cast<long>(controlErr.detail),
              controlErr.msg ? controlErr.msg : "");
       }

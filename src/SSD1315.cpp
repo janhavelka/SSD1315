@@ -730,15 +730,6 @@ Status SSD1315::_validateConfig(const Config& config,
     return Error(Err::INVALID_CONFIG,
                  "external buffer size set without external buffer");
   }
-  return Ok();
-}
-
-Status SSD1315::validateConfig(const Config& config) const {
-  size_t requiredBufferSize = 0;
-  Status st = _validateConfig(config, requiredBufferSize);
-  if (!st.ok()) {
-    return st;
-  }
   if (_ownsBuffer &&
       byteRangesOverlap(config.externalBuffer, requiredBufferSize, _buffer,
                         getBufferSize())) {
@@ -746,6 +737,11 @@ Status SSD1315::validateConfig(const Config& config) const {
                  "externalBuffer aliases driver-owned storage");
   }
   return Ok();
+}
+
+Status SSD1315::validateConfig(const Config& config) const {
+  size_t requiredBufferSize = 0;
+  return _validateConfig(config, requiredBufferSize);
 }
 
 Status SSD1315::attach(const Config& config) {
@@ -758,12 +754,6 @@ Status SSD1315::attach(const Config& config) {
   Status st = _validateConfig(candidate, requiredBufferSize);
   if (!st.ok()) {
     return st;
-  }
-  if (_ownsBuffer &&
-      byteRangesOverlap(candidate.externalBuffer, requiredBufferSize, _buffer,
-                        getBufferSize())) {
-    return Error(Err::INVALID_CONFIG,
-                 "externalBuffer aliases driver-owned storage");
   }
 
   uint8_t* candidateBuffer = candidate.externalBuffer;
@@ -786,10 +776,6 @@ Status SSD1315::attach(const Config& config) {
   _ownsBuffer = candidateOwnsBuffer;
   _totalPages = static_cast<uint8_t>(_config.height / 8u);
   _attached = true;
-  _initialized = false;
-  _sleeping = true;
-  _panelPowerState = PanelPowerState::UNKNOWN;
-  _powerState = PowerState::OFF;
   _transportTimeoutMs = _config.i2cTimeoutMs;
   markAllDirty();
   return Ok();
@@ -1559,8 +1545,7 @@ void SSD1315::invalidatePanelState() {
 // ============================================================================
 
 Status SSD1315::_probeRaw() {
-  // SSD1315 has no WHOAMI register. We send NOP (0xE3) and check ACK.
-  // NOP command is safe and has no side effects.
+  // An ACK for SSD1315 NOP (0xE3) cannot identify the controller.
   const uint8_t buf[2] = {cmd::CTRL_COMMAND, cmd::NOP};
   Status st = _i2cWriteRaw(buf, 2);  // No health tracking!
 
@@ -1586,7 +1571,7 @@ Status SSD1315::_runBlockingOperation(OperationKind kind) {
     return Error(Err::UNSUPPORTED,
                  "resync requires a full framebuffer");
   }
-  if ((kind == OperationKind::RESYNC || kind == OperationKind::WAKE) &&
+  if (kind == OperationKind::RESYNC &&
       _config.displayOnDelayMs != 0 && _config.nowMs == nullptr) {
     return Error(Err::INVALID_CONFIG,
                  "blocking display-on requires nowMs callback");
@@ -1718,10 +1703,6 @@ void SSD1315::tick(uint32_t nowMs) {
 void SSD1315::end() {
   detach();
 }
-
-// ============================================================================
-// Display initialization
-// ============================================================================
 
 // ============================================================================
 // Raw command access
@@ -1984,25 +1965,17 @@ void SSD1315::setPageCycleInterval(uint32_t intervalMs) {
 // ============================================================================
 
 void SSD1315::tickPowerOn(uint32_t nowMs) {
-  if (_powerState == PowerState::INIT_DELAY) {
-    if (_config.displayOnDelayMs == 0) {
-      _powerState = PowerState::READY;
-      _powerOnDelayStarted = false;
-      if (!_sleeping) _panelPowerState = PanelPowerState::ON;
-      return;
-    }
-    if (!_powerOnDelayStarted) {
-      _powerOnMs = nowMs;
-      _powerOnDelayStarted = true;
-      return;
-    }
-    // Unsigned subtraction handles 32-bit clock rollover correctly.
-    uint32_t elapsed = nowMs - _powerOnMs;
-    if (elapsed >= _config.displayOnDelayMs) {
-      _powerState = PowerState::READY;
-      _powerOnDelayStarted = false;
-      if (!_sleeping) _panelPowerState = PanelPowerState::ON;
-    }
+  if (_powerState != PowerState::INIT_DELAY) return;
+  if (!_powerOnDelayStarted) {
+    _powerOnMs = nowMs;
+    _powerOnDelayStarted = true;
+    return;
+  }
+  // Unsigned subtraction handles 32-bit clock rollover correctly.
+  if (nowMs - _powerOnMs >= _config.displayOnDelayMs) {
+    _powerState = PowerState::READY;
+    _powerOnDelayStarted = false;
+    if (!_sleeping) _panelPowerState = PanelPowerState::ON;
   }
 }
 
@@ -2540,23 +2513,6 @@ uint8_t SSD1315::bufferBit(int16_t y) const {
   return 1 << (y & 7);
 }
 
-bool SSD1315::isInBuffer(int16_t x, int16_t y) const {
-  if (!_attached || _buffer == nullptr) {
-    return false;
-  }
-  if (x < 0 || x >= _config.width || y < 0 || y >= _config.height) {
-    return false;
-  }
-  // In page buffer mode, check if y is in current buffer range
-  if (isPageBufferMode()) {
-    uint8_t page = y / 8;
-    uint8_t bufferStartPage = _currentBufferPage * _config.pageBufferPages;
-    uint8_t bufferEndPage = bufferStartPage + _config.pageBufferPages - 1;
-    return page >= bufferStartPage && page <= bufferEndPage;
-  }
-  return true;
-}
-
 bool SSD1315::_clipRect(int16_t x, int16_t y, int16_t w, int16_t h,
                         int32_t& x0, int32_t& y0, int32_t& x1,
                         int32_t& y1) const {
@@ -2856,7 +2812,7 @@ void SSD1315::fill() {
 
 void SSD1315::setPixel(int16_t x, int16_t y, bool on) {
   if (!_attached || _buffer == nullptr) return;
-  if (!isInBuffer(x, y)) return;
+  if (x < 0 || x >= _config.width) return;
 
   int16_t bufY = 0;
   if (!_bufferRow(y, bufY)) return;
@@ -2875,7 +2831,7 @@ void SSD1315::setPixel(int16_t x, int16_t y, bool on) {
 
 bool SSD1315::getPixel(int16_t x, int16_t y) const {
   if (!_attached || _buffer == nullptr) return false;
-  if (!isInBuffer(x, y)) return false;
+  if (x < 0 || x >= _config.width) return false;
 
   int16_t bufY = 0;
   if (!_bufferRow(y, bufY)) return false;

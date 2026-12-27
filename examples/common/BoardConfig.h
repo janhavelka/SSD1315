@@ -19,8 +19,8 @@ namespace pins {
 // EXAMPLE DEFAULT BOARD CONFIG - ESP32-S2 / ESP32-S3 REFERENCE HARDWARE
 // ====================================================================
 // These pins are NOT library defaults. They are example-only values.
-// Override them for your board by creating your own BoardConfig.h or
-// passing explicit values to Config structs in your application.
+// Change these constants for your board or pass your own pins to
+// transport::initWire(). SSD1315::Config has no GPIO fields.
 // ====================================================================
 
 /// @brief I2C SDA pin (data line). Example default for ESP32-S2/S3.

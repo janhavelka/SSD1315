@@ -85,13 +85,18 @@ inline SSD1315::TransportResult wireWrite(uint8_t addr, const uint8_t* data,
 }
 
 /**
- * @brief Initialize Wire with default pins and frequency.
+ * @brief Initialize Wire on application-supplied pins at startup.
  *
- * @param sda SDA pin number
- * @param scl SCL pin number
- * @param freq I2C clock frequency in Hz (default 400kHz)
- * @param timeoutMs I2C timeout in milliseconds (default 50ms)
- * @return true on success
+ * On ESP32, release the lines and attempt a bus clear before Wire.begin().
+ * Call only while the application has exclusive access to both pins.
+ *
+ * @param sda Board-valid SDA GPIO number.
+ * @param scl Board-valid SCL GPIO number.
+ * @param freq I2C clock frequency in Hz (default 400000).
+ * @param timeoutMs ESP32 bus-clear deadline and Wire timeout in ms (default 50).
+ * @param address Ignored for compatibility. Set SSD1315::Config::i2cAddress
+ *        to select the display for driver transactions.
+ * @return true on success, false if bus clear or Wire.begin() fails.
  */
 inline bool initWire(int sda, int scl, uint32_t freq = 400000, uint16_t timeoutMs = 50,
                      uint8_t address = 0x3C) {

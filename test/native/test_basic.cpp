@@ -11,12 +11,9 @@
 #include "Arduino.h"
 #include "Wire.h"
 
-SerialClass Serial;
 TwoWire Wire;
 uint32_t gMillis = 0;
 uint32_t gMicros = 0;
-uint32_t gMillisStep = 0;
-uint32_t gMicrosStep = 0;
 
 #include "SSD1315.h"
 #include "test_i2c_transport.cpp"

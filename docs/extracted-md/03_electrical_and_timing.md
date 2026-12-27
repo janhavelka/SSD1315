@@ -15,7 +15,10 @@
 | I2C idle before new transmission | 1.3 us min | SSD1315 datasheet, p. 33 |
 | Reset state | Display off, 128 x 64 mode, normal mapping, column counter 0, contrast `0x7F` | SSD1315 datasheet, p. 19 |
 
-Power sequencing matters:
+The I2C limits above also appear in the Wisevision module's timing table
+(section 3.3.5.1, PDF page 18). The raw text extraction omits the table.
+
+## Power sequencing
 
 - For external VCC, the datasheet gives a power-on/off sequence with VDD and VCC ordered to avoid stressing internal protection structures. Source: SSD1315 datasheet, p. 23.
 - For charge-pump applications, the datasheet and module spec provide separate power-on/off flows. Source: SSD1315 datasheet, p. 24; module spec, pp. 20-26.

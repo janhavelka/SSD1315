@@ -1,8 +1,8 @@
 # SSD1315 Controller Reference
 
-Controller and module facts the driver relies on. Driver usage, configuration
-fields, and error codes are documented in `README.md`; this file records only
-the hardware contract behind them.
+This guide separates controller requirements, the Wisevision module's example
+settings and the driver's implementation choices. See the [README](../README.md)
+for the public API.
 
 ## 1. Sources
 
@@ -11,10 +11,9 @@ the hardware contract behind them.
 | Solomon Systech SSD1315 datasheet, Rev 1.1, Apr 2017 | `docs/SSD1315_datasheet.pdf` | Appendix IV (command tables and command descriptions) carries Rev 1.0, Dec 2016 page headers |
 | Wisevision `X096-2864KSWPG01-H30` module specification, Ver A, 2022-03-28 | `docs/Wisevision_X096-2864KSWPG01-H30_module_spec.pdf` | Reference module; lists Driver IC: SSD1315 |
 
-Text extractions of both PDFs are in `docs/pdf-extracted-md/`. Page references
-below are to the `## Page N` headings of those extracted markdown files, not to
-the printed page numbers. Where a value exists only in a figure or image that
-the extraction did not capture, it is marked "not stated in the extraction".
+Page numbers count physical PDF pages, starting at 1. The repository's
+`docs/pdf-extracted-md/` transcripts use the same numbering. Check the original
+PDF for figures, tables and units that the extraction misses.
 
 ## 2. I2C protocol
 
@@ -27,7 +26,7 @@ Datasheet section 6.1.5 (extraction pages 15-16), Table 1-2 and section 1.1
 | --- | --- |
 | 7-bit slave address | `0111 10 SA0` = `0x3C` (SA0 = 0) or `0x3D` (SA0 = 1) |
 | SA0 source | The D/C# pin acts as SA0 in I2C mode; board wiring selects the address |
-| 8-bit forms | `0x78` / `0x7A` are the address-plus-R/W# byte, not the 7-bit address |
+| Write address byte | `0x78` / `0x7A` includes the low write bit. Pass the 7-bit address to the driver. |
 | Pin roles (I2C mode) | D2 = SDAOUT, D1 = SDAIN (tied together as SDA), D0 = SCL; other D pins tied LOW; RES# still required |
 | Control byte | `Co D/C# 0 0 0 0 0 0` |
 | `0x00` | Co = 0, D/C# = 0: all following bytes are commands |
@@ -36,8 +35,8 @@ Datasheet section 6.1.5 (extraction pages 15-16), Table 1-2 and section 1.1
 | GDDRAM pointer | Column address pointer increments automatically after each data byte |
 
 The driver sends every transaction as `START, address+W, one control byte
-(0x00 or 0x40), N bytes, STOP`. It never emits `0x80` / `0xC0`; each bounded
-command list or data chunk is its own transaction with a single control byte.
+(0x00 or 0x40), N bytes, STOP`. It never uses `0x80` or `0xC0` as a control
+byte. Both values can occur in the payload.
 
 ### Acknowledge caveat
 
@@ -54,8 +53,8 @@ address; a missing ACK does not by itself prove the controller is absent.
 
 ### Write-only over I2C
 
-- Table 1-2 (Status Register Read): "No status read is provided for serial
-  mode."
+- Table 1-2 describes the status register. Section 1.2.22 (page 56) restricts
+  status reads to the parallel interfaces.
 - Section 1.1 (Data Read/Write): "No data read is provided in serial mode
   operation."
 
@@ -78,10 +77,9 @@ controller state or RAM.
 | tF | Fall time, data and clock | - | 300 | ns |
 | tIDLE | Idle time before a new transmission | 1.3 | - | us |
 
-tcycle >= 2.5 us gives a maximum SCL of 400 kHz. This table is the
-controller datasheet's; the module specification's I2C timing table
-(section 3.3.5.1) is an image and its values are not stated in the
-extraction.
+The Wisevision timing table (section 3.3.5.1, PDF page 18) matches every
+limit in controller Table 9-6. Both specify a minimum 2.5 us clock cycle,
+equivalent to a maximum SCL frequency of 400 kHz.
 
 ## 3. Commands used by the driver
 
@@ -186,8 +184,9 @@ Power ON:
 2. Wait tON (minimum 0 ms), power ON VBAT.
 3. After VDD is stable, wait at least 20 ms (t0); set RES# LOW for at least
    3 us (t1), then HIGH.
-4. After setting RES# LOW, wait at least 3 us (t2). Then send `0x8D` (enable
-   charge pump) and `0xAF`.
+4. After setting RES# LOW, wait at least 3 us (t2). Send `0x8D` with the
+   module's pump-enable argument (charge-pump command table, page 40)
+   before `0xAF`.
 5. "SEG/COM will be ON after 100ms (tAF)."
 
 Power OFF:
@@ -297,7 +296,9 @@ perform that recovery or rewrite data itself.
 
 ## 6. Wisevision X096-2864KSWPG01-H30 module
 
-Module specification: identity (extraction pages 1 and 5), 3.2 DC characteristics (page 9), 3.3.5.1 (page 18), 4.2 and 4.3 (page 20), 4.4.1 (pages 21-24), 4.4.2 (pages 25-26).
+See the module specification for identity (pages 1 and 5), DC characteristics
+(section 3.2, page 9), I2C timing (section 3.3.5.1, page 18), power and reset
+(sections 4.2–4.3, page 20) and application examples (section 4.4, pages 21–28).
 
 ### Identity
 
@@ -339,10 +340,10 @@ The module notes repeat the controller rules: VCC / VBAT float when off; never
 pull VDD, VCC, or VBAT to ground; do not power down VDD before VCC / VBAT. The
 module reset state list (4.3) is identical to datasheet section 6.5.
 
-### Module initialisation sequence (section 4.4, verbatim byte order)
+### Module initialisation examples (section 4.4)
 
-From the `External setting` / `Internal setting(Charge pump)` C listings and
-the 4.4.1 / 4.4.2 flowcharts. The listings toggle RES# high-low-high first.
+The table follows the C listings on pages 22–23 and 26–27. Both toggle
+RES# high-low-high first. The listings show command bytes only here.
 
 | Bytes | Meaning |
 | --- | --- |
@@ -359,18 +360,22 @@ the 4.4.1 / 4.4.2 flowcharts. The listings toggle RES# high-low-high first.
 | `0xC8` | COM scan COM63 -> COM0 |
 | `0xD3 0x00` | Display offset 0 |
 | `0xD5 0x90` | Divide ratio 1, oscillator trim 9 |
-| `0xD9 0x22` | Pre-charge phase 1 = 2, phase 2 = 2 |
+| `0xD9 0x22` | Both pre-charge phases use code 2 (4 DCLK each by the command table) |
 | `0xDA 0x12` | Alternative COM pins, no left/right remap |
 | `0xDB 0x30` | VCOMH ~0.83 VCC |
 | `0x8D 0x10` (external VCC) or `0x8D 0x14` (internal DC/DC) | Charge pump off / 7.5 V |
 | `0xAF` | Display on |
 
-The flowcharts add "Clear Screen" before `0xAF` and, for external VCC, power
-up VCC after the configuration commands and before `0xAF`.
+The power-up diagrams use a different order. Both start configuration with
+`0xD5 0x90` after display off. For external VCC (page 21), disable the pump
+during setup, clear the screen, then supply and stabilize VCC before `0xAF`.
+For internal DC/DC (page 25), clear the screen before `0x8D 0x14` and `0xAF`.
+The driver's post-`0xAF` guard cannot provide the earlier rail-stabilization
+delay. The application owns power sequencing.
 
-The module never sends `0xAD` or `0x20`: it uses the POR external IREF and the
-POR page addressing mode, positioning the RAM pointer with `0x00`, `0x10`, and
-`0xB0`.
+The example listings omit `0xAD` and `0x20`. They rely on reset defaults for
+external IREF and page addressing and position the pointer with `0x00`,
+`0x10` and `0xB0`.
 
 ### IREF
 
@@ -391,7 +396,8 @@ recommendation does not replace the module's stated current limit.
 
 | Module bytes | Config field | Value |
 | --- | --- | --- |
-| `0xA8 0x3F` | `width`, `height` | 128, 64 |
+| Module geometry | `width` | 128 columns |
+| `0xA8 0x3F` | `height` | 64 rows (MUX = 63 + 1) |
 | `0x81 0xB0` | `contrast` | `0xB0` |
 | `0xA1` | `flipX` | `true` |
 | `0xC8` | `flipY` | `true` |
@@ -469,7 +475,8 @@ configuration because they send columns `0x00`..`0x7F`. Raw passthrough
 - The driver additionally sends `0x2E`, `0x23 0x00`, `0xD6 0x00`, and
   `0xA3 0x00 height` so that scroll, fade, zoom, and scroll-area state are
   known after initialisation regardless of prior controller state.
-- The driver never sends the page-mode pointer commands `0x00`..`0x0F`,
-  `0x10`..`0x17`, `0xB0`..`0xB7`; they are exposed as constants only.
+- Built-in initialization and flushing omit page-mode pointer commands
+  `0x00`..`0x0F`, `0x10`..`0x17` and `0xB0`..`0xB7`. Applications can
+  still send them through raw command passthrough.
 - The driver does not drive RES# or any power rail; the reset and power
   sequences in sections 4 and 6 are the application's responsibility.

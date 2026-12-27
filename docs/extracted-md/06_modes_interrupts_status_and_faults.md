@@ -1,6 +1,9 @@
 # Modes, Interrupts, Status, And Faults
 
-SSD1315 has no interrupt output in the typical I2C display module use case. The command table includes a parallel-interface status read bit for display ON/OFF, but the datasheet states that no data read is provided in serial mode operation; common I2C module wiring is therefore command/write oriented. Source: SSD1315 datasheet, p. 46.
+The I2C interface provides no status or GDDRAM readback. The display ON/OFF
+status bit in Table 1-2 is available through the parallel interfaces only
+(SSD1315 datasheet, sections 1.1 and 1.2.22, pp. 46 and 56). The driver
+tracks command outcomes in software and uses no interrupt signal.
 
 Modes and state:
 
@@ -16,4 +19,5 @@ Fault handling is mostly transport-level:
 
 - NACK on address/control/data is an I2C transport failure.
 - If SDAOUT is not connected on a module, the acknowledgement signal is ignored in the I2C bus per the datasheet. Source: SSD1315 datasheet, p. 15.
-- Visual faults such as blank display usually come from power sequencing, charge-pump settings, contrast/precharge/VCOMH, orientation/window setup, or framebuffer data rather than readable status bits.
+- For a blank display, check power sequencing, charge-pump settings, contrast,
+  precharge, VCOMH, orientation, addressing and framebuffer contents.

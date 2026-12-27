@@ -504,7 +504,7 @@ class SSD1315 {
    *
    * @param nowMs Current monotonic time in milliseconds.
    *
-   * @note Non-blocking. Runs at most one flush instruction per call. Data
+   * @note Runs at most one flush instruction per call. Data
    *       payloads are bounded by Config::byteBudgetPerTick.
    *       Its one synchronous transport callback may block for the configured
    *       I2C timeout; tick() never waits for a later poll or admits a retry.
@@ -539,9 +539,9 @@ class SSD1315 {
   const Config& getConfig() const { return _config; }
 
   /**
-  * @brief Get a snapshot of configuration and runtime state.
+   * @brief Get a snapshot of configuration and runtime state.
    * @param[out] out Snapshot populated without performing I2C.
-  * @return Status::Ok() on success.
+   * @return Status::Ok() on success.
    * @note Control booleans are cached command/configuration state and are not
    *       hardware readback; qualify them with controlStateDirty and
    *       PanelPowerState. gddramSynchronized is false while dirty/incomplete.
@@ -706,8 +706,9 @@ class SSD1315 {
    *      startInitialize(), startResync(), or begin().
    * @note Raw passthrough does not validate arbitrary command bit patterns.
    *       Use documented SSD1315 command encodings only.
-   * @note Success invalidates cached panel control/power state; startResync()
-   *       is required before a normal owner-safe flush or wake.
+   * @note Success invalidates cached panel controls, power and GDDRAM state.
+   *       Use startResync() in full-buffer mode. In page-buffer mode, follow
+   *       the initialization and redraw sequence in invalidatePanelState().
    * @note Address NACK proves no command effect and retains modeled state.
    *       Data NACK, timeout, or bus error makes control/power/GDDRAM modeling
    *       unknown because the raw command's effect is ambiguous.
@@ -751,22 +752,21 @@ class SSD1315 {
   /**
    * @brief Send a list of command bytes.
    *
-   * @param cmds Pointer to command bytes
-   * @param len Number of bytes
-   * @return Status Ok on success, I2C error on failure.
+   * @param cmds Pointer to command bytes. May be null for an empty list.
+   * @param len Number of command bytes, 0 to 32.
+   * @return Ok on success, INVALID_CONFIG for a null nonempty list,
+   *         BUFFER_OVERFLOW if the list exceeds either size limit, or the
+   *         admission, initialization or transport error.
    *
    * @pre Controller initialization must have completed successfully through
    *      startInitialize(), startResync(), or begin().
-   * @note A zero-length list is a no-op. A null pointer with len > 0 returns
-   *       INVALID_CONFIG before any I2C transaction.
-   * @note This blocking convenience API accepts at most 32 command bytes and
-   *       invokes the transport once, permitting at most one bus transaction.
-   *       The complete command stream
-   *       plus control byte must fit Config::maxWriteBytes; it is never split
-   *       at opaque command/argument boundaries.
+   * @note After the BUSY and NOT_INITIALIZED checks, a zero-length list
+   *       returns Ok without I2C or invalidating cached panel state.
+   * @note A nonempty list plus its control byte must fit Config::maxWriteBytes.
+   *       The driver sends it in one attempt bounded by Config::i2cTimeoutMs.
    * @note Raw passthrough does not validate arbitrary command sequences.
    *       Use documented SSD1315 command encodings only.
-   * @note Success and failure certainty follow sendCommand().
+   * @note For an attempted transfer, success and failure follow sendCommand().
    */
   Status sendCommandList(const uint8_t* cmds, size_t len);
 
@@ -1293,8 +1293,8 @@ class SSD1315 {
    *          window themselves; offsetting the coordinate draws the scene once
    *          per window instead of once on the panel.
    * @note Use it to skip work that cannot be visible in this window, or to
-   *       report progress. Rows [pageBufferYOffset(), pageBufferYOffset() +
-   *       pageBufferPages * 8) are the ones this window can render.
+   *       report progress. Each window covers up to pageBufferPages * 8 rows
+   *       starting at pageBufferYOffset(), clipped to the panel height.
    */
   int16_t pageBufferYOffset() const;
 
@@ -1305,10 +1305,13 @@ class SSD1315 {
   /**
    * @brief Request flush of all dirty pages.
    *
-   * Starts async flush operation. Actual data transfer happens in tick().
+   * Requests work without I2C. Call tick() or pollFlush() to transfer data.
    *
-   * @return Status Ok if flush started, BUSY if already flushing or a
-   *         cooperative operation/result owns the hardware contract.
+   * @return Ok if the flush started or the buffer was already clean, BUSY
+   *         if a flush, cooperative operation or unconsumed result owns the
+   *         driver, NOT_INITIALIZED before initialization, CONTROL_STATE_UNKNOWN
+   *         if panel controls are uncertain, or STATE_ERROR for dirty data
+   *         during active scrolling.
    *
    * @note If a flush fails, dirty flags for unsent or partially sent pages are
    *       preserved so a later requestFlush() can retry. When rebuilding a
@@ -1318,8 +1321,8 @@ class SSD1315 {
    *       pages remain dirty and require a later requestFlush() retry. This
    *       prevents older bytes already sent to GDDRAM from being treated as
    *       synchronized with newer framebuffer content.
-   * @note While hardware scroll is active, returns STATE_ERROR and preserves
-   *       dirty framebuffer state. Stop scroll before writing GDDRAM.
+   * @note Active scrolling preserves pending dirty data. Stop scrolling
+   *       before writing GDDRAM. A clean buffer requires no transfer.
    * @note Transfers run whenever DISPLAY_OFF is command-confirmed as well as
    *       when the panel is on, so the initialize-off, flush, then wake
    *       sequence works on this legacy path too. Only the non-I2C display-on
@@ -1336,17 +1339,16 @@ class SSD1315 {
    * @param y Top edge (row)
    * @param w Width in pixels
    * @param h Height in pixels
-   * @return Status Ok if flush started, BUSY if already flushing or a
-   *         cooperative operation/result owns the hardware contract.
+   * @return After admission and initialization checks, Ok for an empty or
+   *         fully off-panel rectangle. Otherwise returns requestFlush() status.
    *
    * @note Coordinates are clipped to display bounds.
    * @note Region is expanded to page boundaries vertically.
    * @note Existing dirty pages and columns remain eligible for the same job.
    * @note If a flush fails, dirty flags for affected pages are preserved
    *       conservatively for retry.
-   * @note While hardware scroll is active, this marks the clipped region dirty
-   *       and returns STATE_ERROR through requestFlush(); stop scroll before
-   *       writing GDDRAM.
+   * @note Only the part in the current RAM window is marked dirty. Stop
+   *       scrolling before flushing any dirty data.
    */
   Status requestFlushRect(int16_t x, int16_t y, int16_t w, int16_t h);
 
@@ -1360,17 +1362,20 @@ class SSD1315 {
    * @brief Progress an active flush by explicit instruction and byte budgets.
    *
    * One SSD1315 command/control-byte transaction or one data/control-byte
-   * transaction counts as one instruction. Data instructions also consume
-   * @p byteBudget payload bytes, excluding the 0x40 control byte.
+   * transaction counts as one instruction. All data instructions share
+   * @p byteBudget, which excludes the 0x40 control byte.
    *
    * @param nowMs Current monotonic time in milliseconds.
    * @param maxInstructions Maximum command/data transactions to issue. 0
    *        performs no I2C and returns IN_PROGRESS while a flush is active.
-   * @param byteBudget Maximum data payload bytes to send; must be > 0 when
-   *        maxInstructions is nonzero.
+   * @param byteBudget Maximum data payload bytes to send. Zero is valid only
+   *        when @p maxInstructions is also zero.
    * @return Ok when no active work remains, IN_PROGRESS when more polls are
    *         needed, or an error status if the flush failed.
    *
+   * @note A zero-instruction poll can advance the power-on guard and consume
+   *       a terminal legacy flush result. A page iteration retains its result
+   *       for nextPage(). Use getFlushStatus() for a read-only snapshot.
    * @note Steady-path API for owners that need visible poll budgets. The
    *       regular tick() path calls this with one instruction and
    *       Config::byteBudgetPerTick.
@@ -1400,7 +1405,7 @@ class SSD1315 {
   void clearError() { clearLastError(); }
 
   /**
-   * @brief Block until current flush completes.
+   * @brief Wait for the legacy power-on guard and current flush to complete.
    *
    * Calls tick() internally until flush finishes or times out.
    * Does NOT call delay(); it invokes the configured cooperativeYield hook,
@@ -1421,8 +1426,9 @@ class SSD1315 {
    * @note Config::nowMs supplies subsequent clock samples when configured. If
    *       absent, bounded progress and the finite stalled-clock guard apply.
    *       The argument and hook must use the same monotonic timebase.
-   * @note The timeout is checked before each tick; no transport callback starts
-   *       at or after the wait deadline.
+   * @note An advancing clock is required to enforce elapsed time. The helper
+   *       checks the sampled time before each tick and limits the callback
+   *       timeout to the remaining wait budget.
    * @note Config::flushTimeoutMs remains an independent total-job bound.
    *       A wait timeout preserves dirty retry data and re-dirties the entire
    *       full buffer when an incomplete baseline is being rebuilt.
@@ -1668,7 +1674,6 @@ class SSD1315 {
   // Buffer helpers
   size_t bufferIndex(int16_t x, int16_t y) const;
   uint8_t bufferBit(int16_t y) const;
-  bool isInBuffer(int16_t x, int16_t y) const;
   /// Clip a rectangle to the panel. Returns false when nothing is visible.
   /// Outputs are inclusive panel-space bounds computed in widened math.
   bool _clipRect(int16_t x, int16_t y, int16_t w, int16_t h,

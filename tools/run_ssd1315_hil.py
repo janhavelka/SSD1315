@@ -23,7 +23,7 @@ import time
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 
 SCRIPT_VERSION = "2.8"
@@ -63,7 +63,6 @@ class Expectations:
     esp_idf: Optional[str] = None
     flash_bytes: Optional[int] = None
     psram_bytes: Optional[int] = None
-    strict: bool = False
 
 
 @dataclass
@@ -905,9 +904,6 @@ def classify_serial(command: HilCommand, response: str,
 
     if command.command.startswith(("stress", "soakstep", "flushstress", "burst")):
         expected = parse_command_count(command.command)
-        counters = workload_counters(command.command, clean_response)
-        failures = counters.get("failures")
-        successes = counters.get("successes")
         if command.command.startswith("soakstep"):
             compact = parse_compact_soak(clean_response)
             if not compact:
@@ -927,6 +923,10 @@ def classify_serial(command: HilCommand, response: str,
             if (driver_fail != 0 or consecutive_fail != 0 or
                     driver_state != "READY" or driver_ok <= 0):
                 return "FAIL", "compact soak driver health is not clean", parsed
+        else:
+            counters = workload_counters(command.command, clean_response)
+            failures = counters.get("failures")
+            successes = counters.get("successes")
         if failures == 0 and expected is not None and successes == expected:
             return ("SERIAL_PASS_OPERATOR_REQUIRED" if command.visual_check else "PASS",
                     f"stress counters match N={expected}", parsed)
@@ -951,10 +951,9 @@ def classify_serial(command: HilCommand, response: str,
         return ("SERIAL_PASS_OPERATOR_REQUIRED" if command.visual_check else "PASS",
                 "command-specific success marker found", parsed)
 
-    if command.visual_check and any(pattern.search(clean_response) for pattern in PASS_HINTS):
-        return "SERIAL_PASS_OPERATOR_REQUIRED", "serial OK; visual command requires operator evidence", parsed
-
     if any(pattern.search(clean_response) for pattern in PASS_HINTS):
+        if command.visual_check:
+            return "SERIAL_PASS_OPERATOR_REQUIRED", "serial OK; visual command requires operator evidence", parsed
         return "PASS", "serial response contained an expected success token", parsed
 
     if command.visual_check:
@@ -997,7 +996,7 @@ def response_has_completion(command: HilCommand, response: str) -> bool:
     name = command.command
     if name.startswith("soakstep"):
         return bool(parse_compact_soak(complete_tokens))
-    if name.startswith(("stress", "soakstep", "flushstress", "burst")):
+    if name.startswith(("stress", "flushstress", "burst")):
         counters = workload_counters(name, complete_tokens)
         return bool(
             re.search(r"\bResults:", clean)
@@ -1942,9 +1941,10 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
                         help="Echo command responses to stdout while still writing transcripts")
     parser.add_argument("--continue-on-fail", action="store_true",
                         help="Continue after failed/incomplete results; default stops before the next transaction")
-    parser.add_argument("--strict", action="store_true")
+    parser.add_argument("--strict", action="store_true",
+                        help="Require operator, board, panel, supply, pull-ups, reset wiring and bus speed metadata")
     parser.add_argument("--no-risky-visuals", action="store_true",
-                        help="Skip fill/contrast255/static checker style visual commands")
+                        help="Skip plan entries marked [OLED-risky] in the dry run")
     args = parser.parse_args(argv)
     finite_values = (
         args.timeout,
@@ -1997,7 +1997,6 @@ def expectations_from_args(args: argparse.Namespace) -> Expectations:
         esp_idf=parse_text_or_any(args.expect_esp_idf),
         flash_bytes=args.expect_flash_bytes,
         psram_bytes=args.expect_psram_bytes,
-        strict=args.strict,
     )
 
 

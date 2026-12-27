@@ -2,9 +2,9 @@
  * @file I2cScanner.h
  * @brief Simple I2C bus scanner utility for examples.
  *
- * NOT part of the library API. This is an invasive diagnostic tool for
- * examples: it can reset Wire and mutate bus timeout settings. Do not use it as
- * a production shared-bus scanner without adapting ownership and locking.
+ * This example probes addresses 0x08 through 0x77 on an initialized bus.
+ * An ACK alone cannot identify the device. On ESP32, the scan changes the
+ * Wire timeout and leaves it set. The caller must serialize bus access.
  */
 
 #pragma once

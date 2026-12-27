@@ -1,18 +1,12 @@
 # SSD1315 HIL Runbook
 
-Use this runbook to produce repeatable serial logs, visual evidence, and target
-records summarized by `docs/SSD1315_HARDWARE_VALIDATION.md`.
+Use this runbook to produce repeatable serial logs, visual evidence and target
+records for the [hardware ledger](SSD1315_HARDWARE_VALIDATION.md).
 
 The shipped Arduino and ESP-IDF CLIs are bring-up diagnostics. A production
 shared-bus qualification must additionally exercise the application's sole bus
 owner, operation identity/deadline/cancellation path, and single-attempt
 transport adapter.
-
-Document ownership:
-
-- `docs/SSD1315_HIL_RUNBOOK.md`: procedure, runner options, and the per-target
-  evidence form (appendix).
-- `docs/SSD1315_HARDWARE_VALIDATION.md`: cross-run evidence ledger.
 
 ## Operator Flow
 
@@ -28,10 +22,8 @@ Document ownership:
    `--interactive-visual` when the operator can enter observations during the
    run.
 8. Capture photos or video at the operator-check commands.
-9. Fill `docs/SSD1315_HARDWARE_VALIDATION.md` from the transcript, summary,
-   visual evidence, and fault/soak notes.
-10. Add the dated setup, artifact identifiers, outcomes and limitations to the
-    validation ledger. Keep raw run notes/logs and large media with the artifacts.
+9. Add the dated setup, artifact identifiers, outcomes and limitations to the
+   ledger. Keep raw logs, operator notes and media with the artifacts.
 
 ## 1. Preflight Record
 
@@ -98,7 +90,8 @@ the build dependency graph. The `esp32s3dev` environment is the exact
 `esp32-s3-devkitc1-n16r8` definition. Do not substitute a generic 4 MB S3
 definition or manually copy flash/PSRAM flags from a different board.
 
-Upload the matching target to the connected board. Do not guess the port:
+Choose **one** upload command for the connected board. Replace
+`<serial-port>` with the verified port before running it.
 
 ```powershell
 .\scripts\pio.cmd run -e esp32s3dev --target upload --upload-port <serial-port>
@@ -174,7 +167,7 @@ recording the exact target in the preflight record:
 python tools/run_ssd1315_hil.py --mode soak --port <serial-port> --baud 115200 \
   --out hil_logs --expect-address <0x3C-or-0x3D> --expect-width 128 \
   --expect-height 64 --expect-controller SSD1315 \
-  --expect-panel-profile <configured-profile> --expect-commit <firmware-sha> \
+  --expect-panel-profile <configured-profile> --expect-commit <short-commit> \
   --expect-chip-model <chip> --expect-arduino-core <version> \
   --expect-esp-idf <version> --expect-flash-bytes <bytes> \
   --expect-psram-bytes <bytes> \
@@ -184,11 +177,17 @@ python tools/run_ssd1315_hil.py --mode soak --port <serial-port> --baud 115200 \
   --soak-ops 500 --soak-duration-hours 1 --soak-read-retries 4
 ```
 
-Do not invent strict metadata. If controller marking, panel identity, electrical
-values, or reset wiring are unknown, record `unknown`, omit `--strict`, and
-treat the run as partial serial evidence.
+`--strict` checks that the seven operator and setup fields in this command
+are supplied for a live run. It does not validate their accuracy. If the
+setup is unknown, record `unknown`, omit `--strict` and treat the run as
+partial serial evidence.
 
-For the native ESP-IDF CLI, omit `--expect-arduino-core`, `--expect-chip-model`,
+Record the full source SHA separately. The PlatformIO build embeds
+`git rev-parse --short HEAD`. Supply that value or a shorter prefix for
+`--expect-commit`. The native IDF CMake example leaves the library's
+commit metadata at `unknown` unless the build supplies it.
+
+For the stock ESP-IDF CLI, omit `--expect-commit`, `--expect-arduino-core`, `--expect-chip-model`,
 `--expect-flash-bytes`, and `--expect-psram-bytes`: that CLI does not emit those
 identity fields. Record the physical board and memory configuration in the
 preflight notes instead. `--expect-controller` checks the configured controller
@@ -197,7 +196,9 @@ identity.
 
 Mode meanings:
 
-- `smoke`: version, telemetry, scan/probe, cfg, selftest, final cfg.
+- `smoke` checks version, telemetry, scan/probe, a clean initial configuration,
+  selftest and a final configuration report. The last report permits pending
+  updates from selftest.
 - `functional`: the executable command sequence below.
 - `retention`: clear/display-off/display-on prompts to distinguish live GDDRAM
   state from OLED image retention or panel aging.
@@ -248,7 +249,7 @@ Runner options not shown in the examples above:
 | `--reconnect-attempts` | `0` | Bounded serial-open retry count before the run starts. |
 | `--reconnect-delay-s` | `1.0` | Delay in seconds between serial-open retries. |
 | `--continue-on-fail` | off | Continue collecting after FAIL, REVIEW or timeout; those results still prevent a passing verdict. Default behavior stops at the first unrecovered case. |
-| `--no-risky-visuals` | off | Skip `fill`, full-brightness contrast, and static checkerboard visual commands that stress the OLED. |
+| `--no-risky-visuals` | off | Skip entries marked `[OLED-risky]` in the dry run. Other commands, including self-tests, may still change the display. |
 | `--verbose` | off | Echo command responses to stdout while still writing the transcript. |
 | `--parser-self-test` | off | Run the bounded parser/classifier self-tests and exit without opening a serial port. |
 
@@ -320,9 +321,13 @@ changing the verdict of a failed or incomplete response.
 Status codes and counter values must finish arriving before establishing
 completion.
 
-Serial PASS is not visual PASS. The runner can automatically classify command
-responses, stress counters, and clean `cfg` state, but display appearance rows
-remain `OPERATOR_REQUIRED` unless interactive visual answers are recorded.
+The runner's exit code reflects serial checks and, for `soak` and `all`,
+soak completion. A failed visual observation can still accompany exit code
+zero. Check `visual_pass` in `results.json` and review the operator notes.
+`visual_complete` and `retention_isolation_complete` report whether the
+observations were recorded, including failures. Visual rows default to
+`OPERATOR_REQUIRED`. With `--serial-only` they are `SKIPPED_SERIAL_ONLY`,
+even if `--interactive-visual` is also present.
 The runner always reports `field_ready_claim_allowed: false`; even a complete
 serial/visual run does not establish qualification. Review the hardware ledger's
 serial, visual, fault/recovery, reset, cooperative-owner and soak evidence before
@@ -391,11 +396,13 @@ the restored reference. Recover follows wake so the runner does not
 admit a new scroll operation during the display-on guard.
 Full-on content cannot demonstrate mirroring.
 
-Pass exact runtime expectations when the firmware exposes them:
+Pass the versions printed by the firmware. The runner ignores an initial
+`v` in version strings but compares the rest, including any SDK suffix.
+For example, the July 31 Arduino run reported the following values.
 
 ```text
 --expect-chip-model ESP32-S3 --expect-arduino-core 3.3.11
---expect-esp-idf 5.5.5 --expect-flash-bytes 16777216
+--expect-esp-idf 5.5.5+sha.b774170ff46 --expect-flash-bytes 16777216
 --expect-psram-bytes 8388608
 ```
 
@@ -413,7 +420,7 @@ evidence form.
 | `version` | Build/version/config context prints |  | N/A | N/A |  |  |  |
 | `telemetry` | Uptime, loop heartbeat, reset reason, free heap, and minimum free heap print |  | N/A | N/A |  |  |  |
 | `scan` | Expected address visible |  | N/A | N/A |  |  |  |
-| `probe` | ACK/presence status only |  | N/A | N/A |  |  |  |
+| `probe` | NOP write acknowledged, identity unknown |  | N/A | N/A |  |  |  |
 | `cfg` | Address/profile/dirty/flush state prints |  | N/A | N/A |  |  |  |
 | `selftest` | Serial checks complete without failure |  | N/A; software/serial evidence only | N/A |  |  |  |
 | `pattern checker` | Command reports OK or no error |  | Checkerboard visible and aligned |  |  |  |  |
@@ -436,7 +443,7 @@ evidence form.
 | `flush` | Full rewrite reports OK |  | Asymmetric reference restored after scroll |  |  |  |  |
 | `display off` | Command reports OK |  | Panel turns off |  |  |  |  |
 | `display on` | Command reports OK without STATE_ERROR |  | Asymmetric reference reappears unchanged |  |  |  |  |
-| `recover` | Command reports OK or precise error |  | Display usable after redraw/flush |  |  |  |  |
+| `recover` | Command succeeds, record any error as a failure |  | Display usable after redraw/flush |  |  |  |  |
 | `stress 100` | Bounded stress completes |  | No stuck all-on static image |  |  |  |  |
 | `stress_mix 100` | Bounded mixed stress completes |  | No tearing or stale-page artifacts |  |  |  |  |
 | `monitor 1000` | Monitor enables at bounded interval |  | N/A | N/A |  |  |  |
@@ -444,7 +451,7 @@ evidence form.
 | post-monitor `telemetry` | Uptime, loop heartbeat, reset reason, free heap, and minimum free heap print |  | N/A | N/A |  |  |  |
 | final `contrast 127` | Command reports OK |  | Mid-level brightness restored |  |  |  |  |
 | final `clear` | Command reports OK |  | Panel fully blank |  |  |  |  |
-| final `cfg` | No dirty/error state unless explained |  | N/A | N/A |  |  |  |
+| final `cfg` | Initialized, clean framebuffer and controls, no active flush or scroll |  | N/A | N/A |  |  |  |
 
 ## 6. Visual Acceptance Criteria
 
@@ -532,16 +539,17 @@ cfg
 
 Interpretation:
 
-- If the serial output reports successful clears and the panel still shows old
-  content while `display off` is active, treat that as strong evidence of OLED
-  image retention, burn-in, optical residue, or panel damage.
+- If an image persists after `display off`, record the appearance and
+  lighting. Verify the panel actually turned off before attributing the
+  image to retention or damage. Serial success alone cannot establish that.
 - If old content disappears while `display off` is active but returns after
   `display on` before any new draw/flush, power-cycle safely and record whether
   the artifact persists before drawing.
 - If a second panel clears correctly with the same firmware, the original panel
   is suspect.
-- If multiple panels show the same stale live pixels after the same commands,
-  stop HIL and file a software/addressing bug with the transcript and photos.
+- If multiple panels show the same stale pixels, capture the transcript,
+  photos and bus trace. Check shared wiring, panel settings, address windows
+  and flush payloads before assigning a cause.
 
 Do not use this isolation sequence as proof of hardware validation by itself.
 It is a diagnostic step for separating panel artifacts from GDDRAM or flush

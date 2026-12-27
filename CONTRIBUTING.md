@@ -87,8 +87,9 @@ validation. Native ESP-IDF changes need the real example build described in
 [the IDF guide](docs/IDF_PORT.md); Arduino builds and static guards do not replace
 it. Report physical HIL results separately from host tests and compilation.
 
-Release maintainers should follow [docs/RELEASING.md](docs/RELEASING.md); the annotated tag must
-point to the exact commit that passed GitHub Actions.
+Follow [the release guide](docs/RELEASING.md). Check CI for every release
+commit, tag the exact verified commit and wait for the tag's own CI run to
+pass before publishing.
 
 ### Commits
 
