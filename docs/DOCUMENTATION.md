@@ -27,6 +27,15 @@
 
 ## Historical Reviews
 
+Finding 1 from the [December 2026 functional audit](https://github.com/janhavelka/SSD1315/blob/fdde817c4ac88b404de1e7f75dd8eef104ce9b69/docs/functional-audit-2026-12-25.md)
+is resolved. The [implementation prompt](https://github.com/janhavelka/SSD1315/blob/fdde817c4ac88b404de1e7f75dd8eef104ce9b69/docs/prompts/01-fix-filled-circle-symmetry.md)
+and original reproduction are archived in Git history. Before the fix, four
+of the five new native tests failed. For a radius of 1 at (10, 10), byte 137
+stayed at `0x00` after drawing and `0xFF` after erasing. After the fix, all
+162 native tests passed. The new cases verify the expected `0x04` and `0xFB`
+values, symmetry at radii 1–4, one-page rendering, edge clipping and dirty
+pages. These checks cover the host framebuffer only.
+
 The completed [retained-branch review and P2-T verification](https://github.com/janhavelka/SSD1315/blob/c2ca9e9a49c4959653c8570e3f7266cec7b493c0/docs/RETAINED_BRANCH_AUDIT.md)
 are archived in Git history, including the resolution commits, exact CI results
 and original prompt links. P2-T is resolved. The remaining Q1 hardware

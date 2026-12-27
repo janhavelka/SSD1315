@@ -2717,6 +2717,112 @@ void test_draw_char_extreme_coordinates_do_not_narrow_onto_panel() {
   }
 }
 
+void prepareCircleBackground(SSD1315::SSD1315& display, bool on) {
+  if (on) {
+    display.clear();
+  } else {
+    display.fill();
+  }
+  display.clearDirty();
+}
+
+void assertFilledCircleSymmetry(const SSD1315::SSD1315& display, int16_t cx,
+                                int16_t cy, int16_t r, bool on) {
+  TEST_ASSERT_EQUAL(on, display.getPixel(cx, cy));
+  TEST_ASSERT_EQUAL(on, display.getPixel(cx - r, cy));
+  TEST_ASSERT_EQUAL(on, display.getPixel(cx + r, cy));
+  TEST_ASSERT_EQUAL(on, display.getPixel(cx, cy - r));
+  TEST_ASSERT_EQUAL(on, display.getPixel(cx, cy + r));
+  for (int16_t dy = -r; dy <= r; ++dy) {
+    for (int16_t dx = -r; dx <= r; ++dx) {
+      const bool pixel = display.getPixel(cx + dx, cy + dy);
+      TEST_ASSERT_EQUAL(pixel, display.getPixel(cx - dx, cy + dy));
+      TEST_ASSERT_EQUAL(pixel, display.getPixel(cx + dx, cy - dy));
+    }
+  }
+}
+
+void checkFullBufferFilledCircles(bool on) {
+  FakeBus bus;
+  SSD1315::SSD1315 display;
+  TEST_ASSERT_TRUE(display.attach(makeConfig(bus)).ok());
+  for (int16_t r = 1; r <= 4; ++r) {
+    prepareCircleBackground(display, on);
+    display.fillCircle(10, 10, r, on);
+    TEST_ASSERT_EQUAL_UINT32(0u, bus.writeCalls);
+    if (r == 1) {
+      // Page 1, columns 9–11. Only the center column spans rows 9–11.
+      TEST_ASSERT_EQUAL_HEX8(on ? 0x04 : 0xFB, display.getBuffer()[137]);
+      TEST_ASSERT_EQUAL_HEX8(on ? 0x0E : 0xF1, display.getBuffer()[138]);
+      TEST_ASSERT_EQUAL_HEX8(on ? 0x04 : 0xFB, display.getBuffer()[139]);
+    }
+    assertFilledCircleSymmetry(display, 10, 10, r, on);
+    TEST_ASSERT_EQUAL_HEX8(r <= 2 ? 0x02 : 0x03, display.getFlushStatus().dirtyPages);
+  }
+}
+
+void test_fill_circle_draws_small_radii_symmetrically() {
+  checkFullBufferFilledCircles(true);
+}
+
+void test_fill_circle_erases_small_radii_symmetrically() {
+  checkFullBufferFilledCircles(false);
+}
+
+void test_fill_circle_is_symmetric_in_first_page_window() {
+  FakeBus bus;
+  SSD1315::Config cfg = makeConfig(bus);
+  cfg.pageBufferPages = 1;
+  SSD1315::SSD1315 display;
+  TEST_ASSERT_TRUE(display.attach(cfg).ok());
+  for (bool on : {true, false}) {
+    for (int16_t r = 1; r <= 3; ++r) {
+      prepareCircleBackground(display, on);
+      display.fillCircle(10, 3, r, on);
+      TEST_ASSERT_EQUAL_UINT32(0u, bus.writeCalls);
+      assertFilledCircleSymmetry(display, 10, 3, r, on);
+      TEST_ASSERT_EQUAL_HEX8(0x01, display.getFlushStatus().dirtyPages);
+    }
+  }
+}
+
+void test_fill_circle_clips_to_one_visible_left_pixel() {
+  FakeBus bus;
+  SSD1315::SSD1315 display;
+  TEST_ASSERT_TRUE(display.attach(makeConfig(bus)).ok());
+  for (bool on : {true, false}) {
+    prepareCircleBackground(display, on);
+    display.fillCircle(128, 10, 1, on);
+    TEST_ASSERT_EQUAL_UINT32(0u, bus.writeCalls);
+    const uint8_t background = on ? 0x00 : 0xFF;
+    const uint8_t leftPixel = on ? 0x04 : 0xFB;
+    for (size_t i = 0; i < display.getBufferSize(); ++i) {
+      TEST_ASSERT_EQUAL_HEX8(i == 255 ? leftPixel : background, display.getBuffer()[i]);
+    }
+    TEST_ASSERT_EQUAL_HEX8(0x02, display.getFlushStatus().dirtyPages);
+  }
+}
+
+void test_fill_circle_zero_and_negative_radius() {
+  FakeBus bus;
+  SSD1315::SSD1315 display;
+  TEST_ASSERT_TRUE(display.attach(makeConfig(bus)).ok());
+  for (bool on : {true, false}) {
+    for (int16_t r : {0, -1}) {
+      prepareCircleBackground(display, on);
+      display.fillCircle(10, 10, r, on);
+      TEST_ASSERT_EQUAL_UINT32(0u, bus.writeCalls);
+      const uint8_t background = on ? 0x00 : 0xFF;
+      const uint8_t center = on ? 0x04 : 0xFB;
+      for (size_t i = 0; i < display.getBufferSize(); ++i) {
+        const uint8_t expected = r == 0 && i == 138 ? center : background;
+        TEST_ASSERT_EQUAL_HEX8(expected, display.getBuffer()[i]);
+      }
+      TEST_ASSERT_EQUAL_HEX8(r == 0 ? 0x02 : 0x00, display.getFlushStatus().dirtyPages);
+    }
+  }
+}
+
 void test_extreme_circle_coordinates_do_not_wrap_into_panel() {
   FakeBus bus;
   SSD1315::SSD1315 display;
@@ -5664,6 +5770,11 @@ int main(int, char**) {
   RUN_TEST(test_draw_line_clipping_rounds_half_away_from_zero);
   RUN_TEST(test_draw_line_corner_clipping_uses_original_line);
   RUN_TEST(test_draw_char_extreme_coordinates_do_not_narrow_onto_panel);
+  RUN_TEST(test_fill_circle_draws_small_radii_symmetrically);
+  RUN_TEST(test_fill_circle_erases_small_radii_symmetrically);
+  RUN_TEST(test_fill_circle_is_symmetric_in_first_page_window);
+  RUN_TEST(test_fill_circle_clips_to_one_visible_left_pixel);
+  RUN_TEST(test_fill_circle_zero_and_negative_radius);
   RUN_TEST(test_extreme_circle_coordinates_do_not_wrap_into_panel);
   RUN_TEST(test_clipped_rectangle_and_carriage_return_width_match_contracts);
   RUN_TEST(test_out_of_bounds_draws_preserve_external_buffer_guards);

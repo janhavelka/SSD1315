@@ -3190,12 +3190,12 @@ void SSD1315::fillCircle(int16_t cx, int16_t cy, int16_t r, bool on) {
                       static_cast<int32_t>(cy) - y, 2 * y + 1);
     drawSpanIfVisible(static_cast<int32_t>(cx) + y,
                       static_cast<int32_t>(cy) - x, 2 * x + 1);
-    if (y != 0) {  // At y == 0 the mirrored spans repeat the same two columns.
+    if (y != 0) {  // Only cx - y duplicates the center column when y == 0.
       drawSpanIfVisible(static_cast<int32_t>(cx) - y,
                         static_cast<int32_t>(cy) - x, 2 * x + 1);
-      drawSpanIfVisible(static_cast<int32_t>(cx) - x,
-                        static_cast<int32_t>(cy) - y, 2 * y + 1);
     }
+    drawSpanIfVisible(static_cast<int32_t>(cx) - x,
+                      static_cast<int32_t>(cy) - y, 2 * y + 1);
 
     y++;
     err += 1 + 2 * y;

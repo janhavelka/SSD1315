@@ -26,6 +26,8 @@ later removed. Use [README.md](README.md) for current contracts and
 
 ### Fixed
 
+- Fix `fillCircle()` leaving the leftmost pixel unchanged when drawing or
+  erasing circles with radii 1–3.
 - Stop recompiling the framework after each commit in PlatformIO builds:
   `generate_version.py` also runs as a `post:` script and adds the build
   metadata and commit to project sources only.
