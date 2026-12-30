@@ -172,7 +172,7 @@ void loop() {
 | `prechargePhase1` | uint8_t | 2 | Phase 1 code `1..15`; code N encodes 2*N DCLKs |
 | `prechargePhase2` | uint8_t | 2 | Phase 2 code `1..15`; code N encodes 2*N DCLKs |
 | `displayOffset` | uint8_t | 0 | Vertical display offset (`0..63`, command `0xD3`); not a horizontal column offset |
-| `startLine` | uint8_t | 0 | Display start line (`0..height-1`) |
+| `startLine` | uint8_t | 0 | First visible RAM row. Use `0` below 64 rows. A 64-row panel accepts `0..63`. |
 | `offlineThreshold` | uint8_t | 3 | Diagnostic threshold for `OFFLINE`; zero is clamped to 1 on attach. Never gates I2C admission |
 | `externalBuffer` | uint8_t* | nullptr | External framebuffer (optional) |
 | `externalBufferSizeBytes` | size_t | 0 | At least `width * pageBufferPages` for external storage. Must be zero for internal allocation. |
@@ -391,8 +391,8 @@ For a 128x64 full buffer:
 | Sleep | Any valid capacity | 1 |
 | Wake | Clean, completely populated GDDRAM | 1 plus zero-I2C configured guard |
 | Shutdown | Pump already OFF / internal pump | 1 / 2 |
-| Horizontal scroll setup | `maxWriteBytes>=8` | 3: deactivate + setup + activate |
-| Vertical scroll setup | `maxWriteBytes>=9` | 3: deactivate + setup + activate |
+| Horizontal scroll | `maxWriteBytes>=8` | 3 without a rewrite, up to `3 + (height/8)*(2 + 128)` with one |
+| Vertical scroll | `maxWriteBytes>=9` | 3 without a rewrite, up to `3 + (height/8)*(2 + 128)` with one |
 
 The display-on timing interval is a zero-I2C phase after the final command. Its
 cooperative timer is latched by the first owner poll after the synchronous
@@ -400,7 +400,7 @@ transport callback returns, so time spent inside that callback cannot consume
 the post-command guard.
 When a poll allows multiple transactions, its data budget is shared across
 those transactions, so exact data chunking can depend on poll boundaries. The
-safe all-configurations bound is `18 + N*(2 + width)` callbacks.
+safe full-resync bound is `18 + N*(2 + width)` callbacks.
 Per-attempt timeout is clipped to an operation deadline. No callback is started
 at or after that deadline; the final zero-I2C display-on guard is exempt. The
 core performs no retry, bus recovery, lock acquisition, backoff, or bus
@@ -550,12 +550,47 @@ if (st.ok()) {
 // Report st before issuing further control commands.
 ```
 
-While hardware scroll is active, a flush with dirty data returns
-`STATE_ERROR`. To stop an active scroll, call `stopScroll()` and check its
-status. On success, the framebuffer is marked dirty. Redraw if needed
-and flush to restore controller GDDRAM alignment. Starting scroll is rejected
-during page iteration. Stopping active scroll ends any iteration; restart it
-to rewrite every window in page-buffer mode.
+An initial start without a pending rewrite sends three transfers even if RAM
+is dirty or unwritten. While scrolling, a flush with dirty data returns
+`STATE_ERROR`. Stopping an active scroll marks the buffer dirty. A complete
+frame must then be written before another scroll can start. This also applies
+when initialization stops the scroll. `clearDirty()` cannot satisfy this
+requirement.
+
+After an ambiguous `0x2F`, the driver treats the scroll as running until panel
+controls are restored.
+
+A driver object remembers a pending rewrite for one panel with unchanged width
+and height across `begin()`, `attach()` and `detach()`. If the MCU resets, you
+replace the driver object, or you bind it to another panel or with another
+width or height in between, the driver cannot tell whether every RAM byte of
+this panel was rewritten. In these cases, write a full frame after
+`begin()` succeeds and before the first scroll. Use a full flush or a
+complete page iteration. In full-buffer mode, `begin()` with
+`clearOnBegin = true` already writes that frame.
+
+If you move an object with a pending rewrite to another panel, the first
+scroll on that panel may write one extra full frame or return `STATE_ERROR`
+in page-buffer mode until you write every window.
+
+- **Full buffer.** A replacement sends `0x2E`, rewrites the full frame, sends
+  setup, then sends `0x2F`. A restart after `stopScroll()` follows the same
+  sequence unless a full flush has already completed. The panel must be ON
+  or OFF for a rewrite. A start during the power-on guard returns
+  `PANEL_NOT_READY` before I2C if it needs a rewrite. An OFF panel stays off.
+- **Page buffer.** Replacement returns `STATE_ERROR` and leaves the scroll
+  running. Call `stopScroll()` and check its status. Start a new `firstPage()`
+  iteration and render and flush every window through the final `nextPage()`.
+  Scroll starts return `BUSY` during iteration.
+
+The rewrite uses the operation's poll budgets and deadline. `flushTimeoutMs`
+also applies. A transfer failure during the rewrite or a flush timeout leaves
+scrolling stopped and all pages dirty. Consume the cooperative result before
+requesting a new start. The next start rewrites the full frame. A failed
+control command, cancellation after a transfer or deadline expiry after a
+transfer requires resynchronizing panel controls. Drawing during the rewrite
+can leave changes dirty for a later flush. If `clearDirty()` prevents full
+coverage, the start fails with `STATE_ERROR` before setup.
 
 Hardware scroll is currently supported only for 128-column SSD1315
 configurations. Non-128-wide panels may still draw and flush with their
@@ -564,11 +599,19 @@ tested. `startVerticalScroll()` validates its vertical offset against the
 current vertical scroll area configured by `setVerticalScrollArea()`.
 Initialization/resync explicitly commands a full-height area and resets fade,
 zoom, and hardware scroll. `setVerticalScrollArea()` rejects zero rows, an area
-beyond panel height, and `startLine >= scrollRows` before I2C.
+beyond panel height, and `startLine >= scrollRows` before I2C. The new row
+count must also exceed the running scroll's vertical offset. A rejected
+area leaves the cached row count unchanged.
 
 The legacy `startHorizontalScroll()` and `startVerticalScroll()` helpers are
-bounded blocking compatibility calls. They perform up to three sequential
-callback invocations with per-callback `i2cTimeoutMs`. The driver supplies
+bounded blocking compatibility calls. Budget three callbacks without a
+rewrite or up to `3 + (height/8)*(2 + 128)` with one (1,043 at 128×64).
+Enforcing the elapsed `flushTimeoutMs` limit during a blocking rewrite requires
+an advancing `Config::nowMs`. The limit is checked before each batch of up to
+eight callbacks, so a call can overrun it by one batch. Without the clock, the
+callback count and the `i2cTimeoutMs` limit per callback still bound the call,
+but a blocking start directly after wake can end the display-on guard early.
+Let the guard finish with `tick()` first. The driver supplies
 the request ID internally. For caller-controlled IDs, deadlines and
 cancellation, use the cooperative `...ScrollOperation()` APIs.
 

@@ -254,13 +254,15 @@ void pollOperationUntilTerminal(SSD1315::SSD1315& display, FakeBus& bus,
         bus.nowMs, maxTransactions, byteBudget);
     TEST_ASSERT_TRUE(bus.writeCalls - writesBefore <= maxTransactions);
     TEST_ASSERT_FALSE(bus.transactionOverflow);
+    size_t payloadBytes = 0;
     for (size_t index = transactionsBefore; index < bus.transactionCount;
          ++index) {
       const FakeBus::Transaction& tx = bus.transactions[index];
       if (tx.len > 0 && tx.data[0] == SSD1315::cmd::CTRL_DATA) {
-        TEST_ASSERT_TRUE(tx.len - 1u <= byteBudget);
+        payloadBytes += tx.len - 1u;
       }
     }
+    TEST_ASSERT_TRUE(payloadBytes <= byteBudget);
     if (display.getOperationProgress().state != SSD1315::OperationState::ACTIVE) {
       TEST_ASSERT_FALSE(st.inProgress());
       return;
@@ -1562,6 +1564,133 @@ void test_flush_status_error_is_independent_from_direct_command_error() {
                           static_cast<uint8_t>(display.lastError().code));
 }
 
+// Decode horizontal addressing with one physical page per window (21h, 22h).
+void decodeFrame(const FakeBus& bus, size_t first, size_t end,
+                 uint8_t height, uint8_t (&ram)[8][128]) {
+  TEST_ASSERT_FALSE(bus.transactionOverflow);
+  memset(ram, 0xFF, sizeof(ram));
+  size_t cursor = first;
+  for (uint8_t p = 0; p < height / 8; ++p) {
+    TEST_ASSERT_TRUE(cursor + 2 <= end);
+    const uint8_t columns[] = {0x00, 0x21, 0x00, 0x7F};
+    const uint8_t pages[] = {0x00, 0x22, p, p};
+    const auto& col = bus.transactions[cursor++];
+    const auto& page = bus.transactions[cursor++];
+    assertTransactionBytes(col, columns, sizeof(columns));
+    assertTransactionBytes(page, pages, sizeof(pages));
+    size_t x = col.data[2];
+    while (x <= col.data[3]) {
+      TEST_ASSERT_TRUE(cursor < end);
+      const auto& tx = bus.transactions[cursor++];
+      TEST_ASSERT_EQUAL_HEX8(0x40, tx.data[0]);
+      TEST_ASSERT_FALSE(tx.truncated);
+      TEST_ASSERT_TRUE(tx.len > 1 && x + tx.len - 1 <= 128);
+      memcpy(&ram[page.data[2]][x], tx.data + 1, tx.len - 1);
+      x += tx.len - 1;
+    }
+  }
+  TEST_ASSERT_EQUAL_UINT32(end, cursor);
+}
+
+void test_start_line_covers_shown_ram_rows_or_rejects_before_rebinding() {
+  FakeBus bus;
+  SSD1315::SSD1315 display;
+  for (uint8_t height = 16; height <= 64; height += 8) {
+    for (bool windowed : {false, true}) {
+      SSD1315::Config cfg = makeConfig(bus);
+      cfg.height = height;
+      cfg.pageBufferPages = windowed ? 1 : height / 8;
+      cfg.displayOffset = windowed ? 63 : 0;
+      for (uint8_t line = 0; line < 64; ++line) {
+        cfg.startLine = line;
+        if (height < 64 && line != 0) {
+          cfg.i2cAddress = 0x3D;
+          uint8_t* const bound = display.getBuffer();
+          bound[0] = 0xA5;
+          const uint32_t writes = bus.writeCalls;
+          TEST_ASSERT_EQUAL(SSD1315::Err::INVALID_CONFIG, display.validateConfig(cfg).code);
+          TEST_ASSERT_EQUAL(SSD1315::Err::INVALID_CONFIG, display.attach(cfg).code);
+          TEST_ASSERT_EQUAL(SSD1315::Err::INVALID_CONFIG, display.begin(cfg).code);
+          TEST_ASSERT_EQUAL_UINT32(writes, bus.writeCalls);
+          TEST_ASSERT_EQUAL_PTR(bound, display.getBuffer());
+          TEST_ASSERT_EQUAL_HEX8(0xA5, bound[0]);
+          TEST_ASSERT_EQUAL_HEX8(0x3C, display.getSettings().i2cAddress);
+          TEST_ASSERT_TRUE(display.getSettings().initialized);
+          continue;
+        }
+
+        bus.clearTransactions();
+        TEST_ASSERT_TRUE(display.validateConfig(cfg).ok());
+        TEST_ASSERT_TRUE(display.begin(cfg).ok());
+        TEST_ASSERT_TRUE(logContainsCommand(bus, 0x40 | line));
+        TEST_ASSERT_TRUE(logContainsCommandArg(bus, 0xD3, cfg.displayOffset));
+        if (windowed) {
+          TEST_ASSERT_FALSE(display.getSettings().gddramSynchronized);
+          TEST_ASSERT_FALSE(logContainsCommand(bus, 0xAF));
+          renderCompletePageFrame(display, bus, 10);
+        }
+        TEST_ASSERT_TRUE(display.getSettings().gddramSynchronized);
+        uint8_t ram[8][128];
+        decodeFrame(bus, requireCommandIndex(bus, 0x21),
+                    windowed ? bus.transactionCount : requireCommandIndex(bus, 0xAF),
+                    height, ram);
+        // Table 1-4 wraps the start line at RAM row 64, independent of COM offset.
+        for (uint8_t i = 0; i < height; ++i) {
+          const uint8_t row = (line + i) % 64;
+          for (uint8_t x = 0; x < 128; ++x) {
+            const bool pixel = (ram[row / 8][x] & (1u << (row % 8))) != 0;
+            TEST_ASSERT_EQUAL(windowed && row % 8 == 0 && x == row / 8, pixel);
+          }
+        }
+      }
+    }
+  }
+}
+
+void test_scroll_area_uses_the_activated_vertical_offset() {
+  FakeBus bus;
+  SSD1315::SSD1315 display;
+  TEST_ASSERT_TRUE(display.begin(makeConfig(bus)).ok());
+  const auto speed = SSD1315::ScrollSpeed::FRAMES_5;
+  TEST_ASSERT_TRUE(display.startVerticalScrollOperation(
+      operationOptions(1), false, 0, 7, speed, 8).ok());
+  pollOperationUntilTerminal(display, bus);
+  SSD1315::OperationResult result;
+  takeSuccessfulOperation(display, result);
+  bus.clearTransactions();
+  TEST_ASSERT_EQUAL(SSD1315::Err::INVALID_CONFIG, display.setVerticalScrollArea(0, 8).code);
+  TEST_ASSERT_EQUAL(SSD1315::Err::INVALID_CONFIG, display.setVerticalScrollArea(0, 7).code);
+  // Admission at 63 proves neither rejected area replaced the cached 64 rows.
+  TEST_ASSERT_TRUE(display.startVerticalScrollOperation(
+      operationOptions(2), true, 0, 7, speed, 63).ok());
+  TEST_ASSERT_TRUE(display.cancelOperation().ok());
+  TEST_ASSERT_TRUE(display.takeOperationResult(result).ok());
+  TEST_ASSERT_EQUAL_UINT16(0, result.transactionCount);
+  TEST_ASSERT_TRUE(display.getSettings().scrollActive);
+  TEST_ASSERT_EQUAL(SSD1315::Err::INVALID_CONFIG, display.setVerticalScrollArea(0, 8).code);
+  TEST_ASSERT_EQUAL_UINT32(0, bus.transactionCount);
+  TEST_ASSERT_TRUE(display.setVerticalScrollArea(0, 9).ok());
+  const uint8_t area[] = {0x00, 0xA3, 0x00, 0x09};
+  assertTransactionBytes(bus.transactions[0], area, sizeof(area));
+  TEST_ASSERT_TRUE(display.stopScroll().ok());
+  TEST_ASSERT_TRUE(display.setVerticalScrollArea(0, 7).ok());
+  TEST_ASSERT_TRUE(display.startHorizontalScroll(false, 0, 7).ok());
+  TEST_ASSERT_TRUE(display.setVerticalScrollArea(0, 1).ok());
+}
+
+void assertScrollRewrite(const FakeBus& bus, const uint8_t* frame,
+                         const uint8_t* setup, size_t setupLen) {
+  const uint8_t deactivate[] = {0x00, 0x2E};
+  const uint8_t activate[] = {0x00, 0x2F};
+  TEST_ASSERT_TRUE(bus.transactionCount >= 3);
+  assertTransactionBytes(bus.transactions[0], deactivate, sizeof(deactivate));
+  uint8_t ram[8][128];
+  decodeFrame(bus, 1, bus.transactionCount - 2, 64, ram);
+  TEST_ASSERT_EQUAL_HEX8_ARRAY(frame, ram, 1024);
+  assertTransactionBytes(bus.transactions[bus.transactionCount - 2], setup, setupLen);
+  assertTransactionBytes(bus.transactions[bus.transactionCount - 1], activate, sizeof(activate));
+}
+
 void test_scroll_commands_send_expected_byte_sequences() {
   FakeBus bus;
   SSD1315::SSD1315 display;
@@ -1570,13 +1699,9 @@ void test_scroll_commands_send_expected_byte_sequences() {
   bus.clearTransactions();
   TEST_ASSERT_TRUE(display.startHorizontalScroll(
       true, 2, 5, SSD1315::ScrollSpeed::FRAMES_5).ok());
-  const uint8_t hDeactivate[] = {
-      SSD1315::cmd::CTRL_COMMAND, SSD1315::cmd::SCROLL_DEACTIVATE};
-  const uint8_t hSetup[] = {
-      SSD1315::cmd::CTRL_COMMAND, SSD1315::cmd::SCROLL_LEFT, 0x00, 0x02,
-      static_cast<uint8_t>(SSD1315::ScrollSpeed::FRAMES_5), 0x05, 0x00, 0x7F};
-  const uint8_t hActivate[] = {
-      SSD1315::cmd::CTRL_COMMAND, SSD1315::cmd::SCROLL_ACTIVATE};
+  const uint8_t hDeactivate[] = {0x00, 0x2E};
+  const uint8_t hSetup[] = {0x00, 0x27, 0x00, 0x02, 0x06, 0x05, 0x00, 0x7F};
+  const uint8_t hActivate[] = {0x00, 0x2F};
   TEST_ASSERT_EQUAL_UINT32(3u, static_cast<uint32_t>(bus.transactionCount));
   assertTransactionBytes(bus.transactions[0], hDeactivate, sizeof(hDeactivate));
   assertTransactionBytes(bus.transactions[1], hSetup, sizeof(hSetup));
@@ -1585,29 +1710,21 @@ void test_scroll_commands_send_expected_byte_sequences() {
   bus.clearTransactions();
   TEST_ASSERT_TRUE(display.startVerticalScroll(
       false, 0, 7, SSD1315::ScrollSpeed::FRAMES_64, 1).ok());
-  const uint8_t vSetup[] = {
-      SSD1315::cmd::CTRL_COMMAND, SSD1315::cmd::SCROLL_VERT_RIGHT, 0x01, 0x00,
-      static_cast<uint8_t>(SSD1315::ScrollSpeed::FRAMES_64), 0x07, 0x01, 0x00, 0x7F};
-  TEST_ASSERT_EQUAL_UINT32(3u, static_cast<uint32_t>(bus.transactionCount));
-  assertTransactionBytes(bus.transactions[0], hDeactivate, sizeof(hDeactivate));
-  assertTransactionBytes(bus.transactions[1], vSetup, sizeof(vSetup));
-  assertTransactionBytes(bus.transactions[2], hActivate, sizeof(hActivate));
+  const uint8_t vSetup[] = {0x00, 0x29, 0x01, 0x00, 0x02, 0x07, 0x01, 0x00, 0x7F};
+  TEST_ASSERT_EQUAL_UINT32(35u, bus.transactionCount);
+  assertScrollRewrite(bus, display.getBuffer(), vSetup, sizeof(vSetup));
 
   bus.clearTransactions();
   TEST_ASSERT_TRUE(display.startHorizontalScroll(
       false, 0, 0, SSD1315::ScrollSpeed::FRAMES_6).ok());
-  const uint8_t hRightSetup[] = {
-      SSD1315::cmd::CTRL_COMMAND, SSD1315::cmd::SCROLL_RIGHT, 0x00, 0x00,
-      static_cast<uint8_t>(SSD1315::ScrollSpeed::FRAMES_6), 0x00, 0x00, 0x7F};
-  assertTransactionBytes(bus.transactions[1], hRightSetup, sizeof(hRightSetup));
+  const uint8_t hRightSetup[] = {0x00, 0x26, 0x00, 0x00, 0x00, 0x00, 0x00, 0x7F};
+  assertScrollRewrite(bus, display.getBuffer(), hRightSetup, sizeof(hRightSetup));
 
   bus.clearTransactions();
   TEST_ASSERT_TRUE(display.startVerticalScroll(
       true, 7, 7, SSD1315::ScrollSpeed::FRAMES_2, 63).ok());
-  const uint8_t vLeftSetup[] = {
-      SSD1315::cmd::CTRL_COMMAND, SSD1315::cmd::SCROLL_VERT_LEFT, 0x01, 0x07,
-      static_cast<uint8_t>(SSD1315::ScrollSpeed::FRAMES_2), 0x07, 0x3F, 0x00, 0x7F};
-  assertTransactionBytes(bus.transactions[1], vLeftSetup, sizeof(vLeftSetup));
+  const uint8_t vLeftSetup[] = {0x00, 0x2A, 0x01, 0x07, 0x07, 0x07, 0x3F, 0x00, 0x7F};
+  assertScrollRewrite(bus, display.getBuffer(), vLeftSetup, sizeof(vLeftSetup));
 
   bus.clearTransactions();
   TEST_ASSERT_TRUE(display.stopScroll().ok());
@@ -1626,6 +1743,556 @@ void test_scroll_commands_send_expected_byte_sequences() {
   const uint8_t areaBottom[] = {
       SSD1315::cmd::CTRL_COMMAND, SSD1315::cmd::SET_VERT_SCROLL_AREA, 0x3F, 0x01};
   assertTransactionBytes(bus.transactions[0], areaBottom, sizeof(areaBottom));
+}
+
+void test_scroll_replacement_rewrites_frame_before_setup_in_both_directions() {
+  const uint8_t horizontal[] = {0x00, 0x27, 0, 0, 6, 7, 0, 0x7F};
+  const uint8_t vertical[] = {0x00, 0x29, 1, 0, 6, 7, 8, 0, 0x7F};
+  const auto speed = SSD1315::ScrollSpeed::FRAMES_5;
+  for (uint8_t budget : {0, 1, 8}) {  // Zero selects the blocking facade here.
+    FakeBus bus;
+    SSD1315::SSD1315 display;
+    SSD1315::Config cfg = makeConfig(bus);
+    cfg.clearOnBegin = false;
+    TEST_ASSERT_TRUE(display.begin(cfg).ok());
+    for (size_t i = 0; i < 1024; ++i) {
+      display.getBuffer()[i] = static_cast<uint8_t>(i + 17 * (i / 128));
+    }
+    uint8_t expectedFrame[1024];
+    memcpy(expectedFrame, display.getBuffer(), sizeof(expectedFrame));
+    TEST_ASSERT_TRUE(display.isDirty());
+    bus.clearTransactions();
+    TEST_ASSERT_TRUE(display.startHorizontalScroll(true, 0, 7).ok());
+    TEST_ASSERT_EQUAL_UINT32(3, bus.transactionCount);
+    for (bool toVertical : {true, false}) {
+      bus.clearTransactions();
+      const uint32_t successes = display.totalSuccess();
+      if (budget == 0) {
+        TEST_ASSERT_TRUE((toVertical ? display.startVerticalScroll(false, 0, 7, speed, 8)
+                                    : display.startHorizontalScroll(true, 0, 7)).ok());
+      } else {
+        TEST_ASSERT_TRUE((toVertical ? display.startVerticalScrollOperation(
+            operationOptions(1), false, 0, 7, speed, 8)
+            : display.startHorizontalScrollOperation(operationOptions(2), true, 0, 7)).ok());
+        TEST_ASSERT_EQUAL_UINT32(0, bus.transactionCount);
+        pollOperationUntilTerminal(display, bus, budget, 13);
+        SSD1315::OperationResult result;
+        takeSuccessfulOperation(display, result);
+        TEST_ASSERT_EQUAL_UINT16(bus.transactionCount, result.transactionCount);
+        TEST_ASSERT_EQUAL_UINT32(1024, result.bytesCompleted);
+        TEST_ASSERT_EQUAL_UINT16(countDataTransactions(bus), result.dataChunkCount);
+      }
+      assertScrollRewrite(bus, expectedFrame, toVertical ? vertical : horizontal,
+                          toVertical ? sizeof(vertical) : sizeof(horizontal));
+      TEST_ASSERT_EQUAL_HEX8_ARRAY(expectedFrame, display.getBuffer(), sizeof(expectedFrame));
+      TEST_ASSERT_TRUE(display.getSettings().scrollActive);
+      TEST_ASSERT_TRUE(display.getSettings().gddramSynchronized);
+      TEST_ASSERT_EQUAL_UINT32(successes + 1, display.totalSuccess());
+      TEST_ASSERT_TRUE(display.requestFlush().ok());
+      TEST_ASSERT_EQUAL_UINT32(successes + 1, display.totalSuccess());
+    }
+  }
+}
+
+struct ScrollFault {
+  SSD1315::TransportResult transport;
+  SSD1315::Err error;
+  bool ambiguous;
+};
+
+static constexpr ScrollFault SCROLL_FAULTS[] = {
+    {SSD1315::TransportResult::NackAddress(-42), SSD1315::Err::I2C_NACK_ADDR, false},
+    {SSD1315::TransportResult::Timeout(-42), SSD1315::Err::I2C_TIMEOUT, true},
+    {SSD1315::TransportResult::NackData(-42), SSD1315::Err::I2C_NACK_DATA, true},
+    {SSD1315::TransportResult::BusError(-42), SSD1315::Err::I2C_BUS_ERROR, true},
+};
+
+void test_scroll_replacement_fault_at_every_transfer_preserves_progress_and_retry() {
+  const uint8_t setup[] = {0x00, 0x29, 1, 0, 6, 7, 8, 0, 0x7F};
+  const auto speed = SSD1315::ScrollSpeed::FRAMES_5;
+  // 2Eh, eight pages of (21h, 22h, 64 bytes, 64 bytes), setup, 2Fh.
+  for (const auto& fault : SCROLL_FAULTS) {
+    for (uint8_t fail = 1; fail <= 35; ++fail) {
+      FakeBus bus;
+      SSD1315::SSD1315 display;
+      TEST_ASSERT_TRUE(display.begin(makeConfig(bus)).ok());
+      TEST_ASSERT_TRUE(display.startHorizontalScroll(true, 0, 7).ok());
+      bus.clearTransactions();
+      const uint32_t successes = display.totalSuccess();
+      const auto error = fault.error;
+      bus.failResult = fault.transport;
+      bus.failOnWriteCall = bus.writeCalls + fail;
+      TEST_ASSERT_TRUE(display.startVerticalScrollOperation(
+          operationOptions(1), false, 0, 7, speed, 8).ok());
+      pollOperationUntilTerminal(display, bus, 8, 128);
+      SSD1315::OperationResult result;
+      TEST_ASSERT_TRUE(display.takeOperationResult(result).ok());
+      TEST_ASSERT_EQUAL(SSD1315::OperationState::FAILED, result.state);
+      TEST_ASSERT_EQUAL(error, result.status.code);
+      TEST_ASSERT_EQUAL_INT32(-42, result.status.detail);
+      TEST_ASSERT_EQUAL(fault.ambiguous ? SSD1315::EffectState::INDETERMINATE :
+          fail == 1 ? SSD1315::EffectState::NONE : SSD1315::EffectState::PARTIAL,
+          result.effect);
+      TEST_ASSERT_EQUAL_UINT32(fail, bus.transactionCount);
+      TEST_ASSERT_EQUAL_UINT16(fail, result.transactionCount);
+      uint16_t chunks = 0;
+      for (uint8_t i = 1; i < fail - 1 && i <= 32; ++i) {
+        if ((i - 1) % 4 >= 2) ++chunks;
+      }
+      TEST_ASSERT_EQUAL_UINT16(chunks, result.dataChunkCount);
+      TEST_ASSERT_EQUAL_UINT32(64u * chunks, result.bytesCompleted);
+      TEST_ASSERT_EQUAL_UINT32(1, display.totalFailures());
+      TEST_ASSERT_FALSE(display.isFlushing());
+      TEST_ASSERT_EQUAL(fail == 1 || (fail == 35 && fault.ambiguous),
+                        display.getSettings().scrollActive);
+      if (fail == 1) {
+        const uint8_t stop[] = {0x00, 0x2E};
+        assertTransactionBytes(bus.transactions[0], stop, sizeof(stop));
+        TEST_ASSERT_EQUAL(!fault.ambiguous, display.getSettings().gddramSynchronized);
+        TEST_ASSERT_EQUAL_HEX8(0, display.getSettings().dirtyPages);
+      }
+      if (fail >= 2 && fail <= 33) {
+        assertControlStateClean(display);
+        TEST_ASSERT_FALSE(logContainsCommand(bus, 0x29));
+        TEST_ASSERT_FALSE(logContainsCommand(bus, 0x2F));
+        TEST_ASSERT_EQUAL_HEX8(0xFF, display.getSettings().dirtyPages);
+        TEST_ASSERT_FALSE(display.getSettings().gddramSynchronized);
+        TEST_ASSERT_EQUAL(error, display.pollFlush(bus.nowMs, 0, 0).code);
+        TEST_ASSERT_EQUAL_UINT32(1, display.totalFailures());
+        TEST_ASSERT_EQUAL_UINT32(successes, display.totalSuccess());
+        bus.clearTransactions();
+        TEST_ASSERT_TRUE(display.startVerticalScroll(false, 0, 7, speed, 8).ok());
+        assertScrollRewrite(bus, display.getBuffer(), setup, sizeof(setup));
+        TEST_ASSERT_TRUE(display.requestFlush().ok());
+        TEST_ASSERT_EQUAL_UINT32(successes + 1, display.totalSuccess());
+      } else {
+        assertControlStateDirty(display, error);
+        TEST_ASSERT_EQUAL_INT32(-42, display.getSettings().controlStateError.detail);
+        TEST_ASSERT_EQUAL(SSD1315::Err::CONTROL_STATE_UNKNOWN, display.requestFlush().code);
+        TEST_ASSERT_EQUAL_UINT32(successes, display.totalSuccess());
+        TEST_ASSERT_EQUAL(SSD1315::Err::CONTROL_STATE_UNKNOWN,
+                          display.startVerticalScroll(false, 0, 7, speed, 8).code);
+        TEST_ASSERT_EQUAL_UINT32(fail, bus.transactionCount);
+        TEST_ASSERT_TRUE(display.recover().ok());
+        TEST_ASSERT_TRUE(display.getSettings().gddramSynchronized);
+        TEST_ASSERT_FALSE(display.getSettings().scrollActive);
+        assertControlStateClean(display);
+        bus.clearTransactions();
+        TEST_ASSERT_TRUE(display.startVerticalScroll(false, 0, 7, speed, 8).ok());
+        TEST_ASSERT_EQUAL_UINT32(3, bus.transactionCount);
+      }
+      TEST_ASSERT_EQUAL_UINT32(1, display.totalFailures());
+    }
+  }
+}
+
+void test_scroll_stop_and_initialize_faults_preserve_only_known_ram_state() {
+  const uint8_t stop[] = {0x00, 0x2E};
+  const uint8_t pumpAndStop[] = {0x00, 0x8D, 0x14, 0x2E};
+  for (const auto& fault : SCROLL_FAULTS) {
+    for (bool initialize : {false, true}) {
+      FakeBus bus;
+      SSD1315::SSD1315 display;
+      TEST_ASSERT_TRUE(display.begin(makeConfig(bus)).ok());
+      TEST_ASSERT_TRUE(display.startHorizontalScroll(false, 0, 7).ok());
+      TEST_ASSERT_TRUE(display.getSettings().gddramSynchronized);
+      bus.clearTransactions();
+      bus.failResult = fault.transport;
+      if (initialize) {
+        bus.failOnWriteCall = bus.writeCalls + 14;  // Zero-based step 13.
+        TEST_ASSERT_TRUE(display.startInitialize(operationOptions(1)).ok());
+        pollOperationUntilTerminal(display, bus);
+        SSD1315::OperationResult result;
+        TEST_ASSERT_TRUE(display.takeOperationResult(result).ok());
+        TEST_ASSERT_EQUAL(SSD1315::OperationState::FAILED, result.state);
+        TEST_ASSERT_EQUAL(fault.error, result.status.code);
+        TEST_ASSERT_EQUAL_INT32(-42, result.status.detail);
+        TEST_ASSERT_EQUAL(fault.ambiguous ? SSD1315::EffectState::INDETERMINATE
+                                          : SSD1315::EffectState::PARTIAL, result.effect);
+        TEST_ASSERT_EQUAL_UINT16(14, result.transactionCount);
+        TEST_ASSERT_EQUAL_UINT32(14, bus.transactionCount);
+        assertTransactionBytes(bus.transactions[13], pumpAndStop, sizeof(pumpAndStop));
+      } else {
+        bus.failOnWriteCall = bus.writeCalls + 1;
+        const auto st = display.stopScroll();
+        TEST_ASSERT_EQUAL(fault.error, st.code);
+        TEST_ASSERT_EQUAL_INT32(-42, st.detail);
+        TEST_ASSERT_EQUAL_UINT32(1, bus.transactionCount);
+        assertTransactionBytes(bus.transactions[0], stop, sizeof(stop));
+      }
+      const auto settings = display.getSettings();
+      TEST_ASSERT_TRUE(settings.scrollActive);
+      TEST_ASSERT_EQUAL(!fault.ambiguous, settings.gddramSynchronized);
+      TEST_ASSERT_EQUAL_HEX8(0, settings.dirtyPages);
+      assertControlStateDirty(display, fault.error);
+      TEST_ASSERT_EQUAL_INT32(-42, settings.controlStateError.detail);
+      TEST_ASSERT_EQUAL(fault.error, settings.lastError.code);
+      TEST_ASSERT_EQUAL_INT32(-42, settings.lastError.detail);
+      TEST_ASSERT_EQUAL_UINT32(1, settings.totalFailures);
+      TEST_ASSERT_TRUE(display.recover().ok());
+      TEST_ASSERT_TRUE(display.getSettings().gddramSynchronized);
+      TEST_ASSERT_FALSE(display.getSettings().scrollActive);
+      assertControlStateClean(display);
+    }
+  }
+}
+
+void test_scroll_rewrite_flush_timeout_deadline_and_cancel() {
+  for (uint8_t scenario = 0; scenario < 3; ++scenario) {
+    const bool deadline = scenario == 1;
+    const bool cancel = scenario == 2;
+    FakeBus bus;
+    SSD1315::SSD1315 display;
+    SSD1315::Config cfg = makeConfig(bus);
+    cfg.flushTimeoutMs = 30;
+    TEST_ASSERT_TRUE(display.begin(cfg).ok());
+    TEST_ASSERT_TRUE(display.startHorizontalScroll(false, 0, 7).ok());
+    const uint32_t successes = display.totalSuccess();
+    bus.clearTransactions();
+    SSD1315::OperationOptions options = operationOptions(1);
+    options.useDeadline = deadline;
+    options.deadlineMs = bus.nowMs + 6;
+    const uint32_t firstFlushMs = bus.nowMs + 1;  // First poll only sends 2Eh.
+    TEST_ASSERT_TRUE(display.startHorizontalScrollOperation(options, true, 0, 7).ok());
+    for (uint8_t i = 0; i < 5; ++i) {
+      TEST_ASSERT_TRUE(display.pollOperation(bus.nowMs++, deadline ? 8 : 1, 64).inProgress());
+      TEST_ASSERT_EQUAL_UINT32(i + 1, bus.transactionCount);
+      if (deadline) TEST_ASSERT_EQUAL_UINT32(6 - i, bus.transactions[i].timeoutMs);
+    }
+    TEST_ASSERT_EQUAL_HEX8(0xFE, display.getSettings().dirtyPages);
+    if (cancel) {
+      TEST_ASSERT_TRUE(display.cancelOperation().ok());
+    } else {
+      const uint32_t expiry = deadline ? options.deadlineMs : firstFlushMs + cfg.flushTimeoutMs;
+      TEST_ASSERT_EQUAL(SSD1315::Err::TIMEOUT, display.pollOperation(expiry, 8, 64).code);
+    }
+    SSD1315::OperationResult result;
+    TEST_ASSERT_TRUE(display.takeOperationResult(result).ok());
+    TEST_ASSERT_EQUAL(cancel ? SSD1315::OperationState::CANCELLED :
+        deadline ? SSD1315::OperationState::TIMED_OUT : SSD1315::OperationState::FAILED,
+        result.state);
+    TEST_ASSERT_EQUAL(cancel ? SSD1315::Err::CANCELLED : SSD1315::Err::TIMEOUT,
+                      result.status.code);
+    TEST_ASSERT_EQUAL(SSD1315::EffectState::PARTIAL, result.effect);
+    TEST_ASSERT_EQUAL_UINT16(5, result.transactionCount);
+    TEST_ASSERT_EQUAL_UINT32(128, result.bytesCompleted);
+    TEST_ASSERT_EQUAL_UINT32(5, bus.transactionCount);
+    TEST_ASSERT_FALSE(logContainsCommand(bus, 0x27));
+    TEST_ASSERT_FALSE(logContainsCommand(bus, 0x2F));
+    TEST_ASSERT_FALSE(display.isFlushing());
+    TEST_ASSERT_FALSE(display.getSettings().scrollActive);
+    TEST_ASSERT_FALSE(display.getSettings().gddramSynchronized);
+    TEST_ASSERT_EQUAL_HEX8(0xFF, display.getSettings().dirtyPages);
+    TEST_ASSERT_EQUAL(cancel || deadline, display.controlStateDirty());
+    TEST_ASSERT_EQUAL_UINT32(cancel ? 0 : 1, display.totalFailures());
+    if (!deadline && !cancel) {
+      bus.nowMs = firstFlushMs + cfg.flushTimeoutMs;
+      bus.clearTransactions();
+      TEST_ASSERT_TRUE(display.startHorizontalScroll(true, 0, 7).ok());
+      const uint8_t setup[] = {0x00, 0x27, 0, 0, 6, 7, 0, 0x7F};
+      assertScrollRewrite(bus, display.getBuffer(), setup, sizeof(setup));
+    }
+    TEST_ASSERT_EQUAL(cancel || deadline ? SSD1315::Err::CONTROL_STATE_UNKNOWN :
+                                          SSD1315::Err::OK, display.requestFlush().code);
+    TEST_ASSERT_EQUAL_UINT32(cancel ? 0 : 1, display.totalFailures());
+    TEST_ASSERT_EQUAL_UINT32(successes + (cancel || deadline ? 0 : 1), display.totalSuccess());
+  }
+}
+
+void test_scroll_rewrite_requires_coverage_but_allows_new_drawing() {
+  for (bool discard : {true, false}) {
+    FakeBus bus;
+    SSD1315::SSD1315 display;
+    TEST_ASSERT_TRUE(display.begin(makeConfig(bus)).ok());
+    TEST_ASSERT_TRUE(display.startHorizontalScroll(false, 0, 7).ok());
+    const uint32_t successes = display.totalSuccess();
+    bus.clearTransactions();
+    TEST_ASSERT_TRUE(display.startHorizontalScrollOperation(operationOptions(1), true, 0, 7).ok());
+    TEST_ASSERT_TRUE(display.pollOperation(bus.nowMs, 4, 64).inProgress());
+    TEST_ASSERT_EQUAL_UINT32(64, display.getOperationProgress().bytesCompleted);
+    if (discard) display.clearDirty();
+    else display.setPixel(0, 0, true);  // This byte has already been sent.
+    pollOperationUntilTerminal(display, bus);
+    SSD1315::OperationResult result;
+    TEST_ASSERT_TRUE(display.takeOperationResult(result).ok());
+    TEST_ASSERT_FALSE(display.getSettings().gddramSynchronized);
+    assertControlStateClean(display);
+    if (discard) {
+      TEST_ASSERT_EQUAL(SSD1315::OperationState::FAILED, result.state);
+      TEST_ASSERT_EQUAL(SSD1315::Err::STATE_ERROR, result.status.code);
+      TEST_ASSERT_EQUAL_UINT32(128, result.bytesCompleted);
+      TEST_ASSERT_FALSE(display.getSettings().scrollActive);
+      TEST_ASSERT_FALSE(logContainsCommand(bus, 0x27));
+      TEST_ASSERT_FALSE(logContainsCommand(bus, 0x2F));
+      TEST_ASSERT_TRUE(display.requestFlush().ok());
+      TEST_ASSERT_EQUAL_UINT32(successes, display.totalSuccess());
+      bus.clearTransactions();
+      TEST_ASSERT_TRUE(display.startHorizontalScroll(true, 0, 7).ok());
+      TEST_ASSERT_EQUAL_UINT32(1024, countDataPayloadBytes(bus, 0));
+    } else {
+      TEST_ASSERT_TRUE(result.status.ok());
+      TEST_ASSERT_EQUAL_UINT32(1024, result.bytesCompleted);
+      TEST_ASSERT_TRUE(display.getSettings().scrollActive);
+      TEST_ASSERT_EQUAL_HEX8(0x01, display.getSettings().dirtyPages);
+      TEST_ASSERT_EQUAL(SSD1315::Err::STATE_ERROR, display.requestFlush().code);
+      TEST_ASSERT_EQUAL_UINT32(successes + 1, display.totalSuccess());
+    }
+    TEST_ASSERT_EQUAL_UINT32(0, display.totalFailures());
+  }
+}
+
+void test_scroll_restart_after_stop_or_initialize_requires_one_full_rewrite() {
+  for (bool initialize : {false, true}) {
+    FakeBus bus;
+    SSD1315::SSD1315 display;
+    TEST_ASSERT_TRUE(display.begin(makeConfig(bus)).ok());
+    TEST_ASSERT_TRUE(display.startHorizontalScroll(false, 0, 7).ok());
+    if (initialize) {
+      TEST_ASSERT_TRUE(display.startInitialize(operationOptions(1)).ok());
+      pollOperationUntilTerminal(display, bus);
+      SSD1315::OperationResult result;
+      takeSuccessfulOperation(display, result);
+    } else {
+      TEST_ASSERT_TRUE(display.stopScroll().ok());
+    }
+    TEST_ASSERT_FALSE(display.getSettings().scrollActive);
+    display.clearDirty();
+    bus.clearTransactions();
+    TEST_ASSERT_TRUE(display.startHorizontalScroll(true, 0, 7).ok());
+    const uint8_t setup[] = {0x00, 0x27, 0, 0, 6, 7, 0, 0x7F};
+    assertScrollRewrite(bus, display.getBuffer(), setup, sizeof(setup));
+    TEST_ASSERT_TRUE(display.stopScroll().ok());
+    TEST_ASSERT_TRUE(display.requestFlush().ok());
+    drainFlush(display, bus);
+    TEST_ASSERT_TRUE(display.getSettings().gddramSynchronized);
+    bus.clearTransactions();
+    TEST_ASSERT_TRUE(display.startHorizontalScroll(false, 0, 7).ok());
+    TEST_ASSERT_EQUAL_UINT32(3, bus.transactionCount);
+  }
+}
+
+void assertScrollAfterInitialize(SSD1315::SSD1315& display, FakeBus& bus,
+                                 bool rewriteRequired) {
+  const uint8_t setup[] = {0x00, 0x27, 0, 0, 6, 7, 0, 0x7F};
+  TEST_ASSERT_FALSE(display.getSettings().scrollActive);
+  assertControlStateClean(display);
+  bus.clearTransactions();
+  if (rewriteRequired && display.isPageBufferMode()) {
+    TEST_ASSERT_EQUAL(SSD1315::Err::STATE_ERROR, display.startHorizontalScroll(true, 0, 7).code);
+    TEST_ASSERT_EQUAL_UINT32(0, bus.transactionCount);
+    renderPageFrameAwaitingFinalAdvance(display, bus, true);
+    uint8_t ram[8][128];
+    decodeFrame(bus, 0, bus.transactionCount, 64, ram);
+    bus.clearTransactions();
+    TEST_ASSERT_EQUAL(SSD1315::Err::BUSY, display.startHorizontalScroll(true, 0, 7).code);
+    TEST_ASSERT_EQUAL_UINT32(0, bus.transactionCount);
+    TEST_ASSERT_FALSE(display.nextPage());
+    TEST_ASSERT_TRUE(display.getSettings().gddramSynchronized);
+  }
+  TEST_ASSERT_TRUE(display.startHorizontalScroll(true, 0, 7).ok());
+  TEST_ASSERT_TRUE(display.getSettings().scrollActive);
+  if (rewriteRequired && !display.isPageBufferMode()) {
+    assertScrollRewrite(bus, display.getBuffer(), setup, sizeof(setup));
+  } else {
+    const uint8_t stop[] = {0x00, 0x2E};
+    const uint8_t start[] = {0x00, 0x2F};
+    TEST_ASSERT_EQUAL_UINT32(3, bus.transactionCount);
+    assertTransactionBytes(bus.transactions[0], stop, sizeof(stop));
+    assertTransactionBytes(bus.transactions[1], setup, sizeof(setup));
+    assertTransactionBytes(bus.transactions[2], start, sizeof(start));
+  }
+}
+
+void failVerticalScrollActivation(SSD1315::SSD1315& display, FakeBus& bus,
+                                  const ScrollFault& fault) {
+  const uint8_t stop[] = {0x00, 0x2E};
+  const uint8_t setup[] = {0x00, 0x29, 1, 0, 6, 7, 8, 0, 0x7F};
+  const uint8_t activate[] = {0x00, 0x2F};
+  TEST_ASSERT_FALSE(display.getSettings().scrollActive);
+  bus.clearTransactions();
+  bus.failOnWriteCall = bus.writeCalls + 3;
+  bus.failResult = fault.transport;
+  TEST_ASSERT_TRUE(display.startVerticalScrollOperation(
+      operationOptions(1), false, 0, 7, SSD1315::ScrollSpeed::FRAMES_5, 8).ok());
+  pollOperationUntilTerminal(display, bus);
+  SSD1315::OperationResult result;
+  TEST_ASSERT_TRUE(display.takeOperationResult(result).ok());
+  TEST_ASSERT_EQUAL(SSD1315::OperationState::FAILED, result.state);
+  TEST_ASSERT_EQUAL(fault.error, result.status.code);
+  TEST_ASSERT_EQUAL_INT32(-42, result.status.detail);
+  TEST_ASSERT_EQUAL(fault.ambiguous ? SSD1315::EffectState::INDETERMINATE
+                                    : SSD1315::EffectState::PARTIAL, result.effect);
+  TEST_ASSERT_EQUAL_UINT16(3, result.transactionCount);
+  TEST_ASSERT_EQUAL_UINT32(3, bus.transactionCount);
+  assertTransactionBytes(bus.transactions[0], stop, sizeof(stop));
+  assertTransactionBytes(bus.transactions[1], setup, sizeof(setup));
+  assertTransactionBytes(bus.transactions[2], activate, sizeof(activate));
+  assertControlStateDirty(display, fault.error);
+  TEST_ASSERT_EQUAL_UINT32(1, display.totalFailures());
+  bus.clearTransactions();
+}
+
+void test_vertical_activation_fault_guards_area_only_if_scroll_may_be_running() {
+  for (const auto& fault : SCROLL_FAULTS) {
+    FakeBus bus;
+    SSD1315::SSD1315 display;
+    TEST_ASSERT_TRUE(display.begin(makeConfig(bus)).ok());
+    failVerticalScrollActivation(display, bus, fault);
+    if (fault.ambiguous) {
+      for (uint8_t rows : {8, 7}) {
+        TEST_ASSERT_EQUAL(SSD1315::Err::INVALID_CONFIG,
+                          display.setVerticalScrollArea(0, rows).code);
+        // Offset 63 still fits the original 64 rows and reaches the control gate.
+        TEST_ASSERT_EQUAL(SSD1315::Err::CONTROL_STATE_UNKNOWN, display.startVerticalScroll(
+            false, 0, 7, SSD1315::ScrollSpeed::FRAMES_5, 63).code);
+      }
+      TEST_ASSERT_EQUAL_UINT32(0, bus.transactionCount);
+      TEST_ASSERT_EQUAL(fault.error, display.lastError().code);
+      TEST_ASSERT_EQUAL_INT32(-42, display.lastError().detail);
+      TEST_ASSERT_EQUAL_INT32(-42, display.getSettings().controlStateError.detail);
+    }
+    TEST_ASSERT_EQUAL(fault.ambiguous, display.getSettings().scrollActive);
+    const uint8_t rows = fault.ambiguous ? 9 : 7;
+    TEST_ASSERT_TRUE(display.setVerticalScrollArea(0, rows).ok());
+    const uint8_t area[] = {0x00, 0xA3, 0, rows};
+    TEST_ASSERT_EQUAL_UINT32(1, bus.transactionCount);
+    assertTransactionBytes(bus.transactions[0], area, sizeof(area));
+    TEST_ASSERT_EQUAL(fault.ambiguous, display.getSettings().scrollActive);
+    TEST_ASSERT_EQUAL_UINT32(1, display.totalFailures());
+  }
+}
+
+void test_vertical_activation_fault_rewrite_after_initialize_only() {
+  for (const auto& fault : SCROLL_FAULTS) {
+    for (bool windowed : {false, true}) {
+      FakeBus bus;
+      SSD1315::SSD1315 display;
+      auto cfg = makeConfig(bus);
+      if (windowed) cfg.pageBufferPages = 1;
+      TEST_ASSERT_TRUE(display.begin(cfg).ok());
+      failVerticalScrollActivation(display, bus, fault);
+      TEST_ASSERT_TRUE(display.startInitialize(operationOptions(2)).ok());
+      pollOperationUntilTerminal(display, bus);
+      SSD1315::OperationResult result;
+      takeSuccessfulOperation(display, result);
+      TEST_ASSERT_EQUAL_UINT32(17, bus.transactionCount);
+      TEST_ASSERT_EQUAL_UINT32(0, countDataTransactions(bus));
+      assertScrollAfterInitialize(display, bus, fault.ambiguous);
+    }
+  }
+}
+
+void test_scroll_rewrite_survives_begin_and_detach_until_frame_coverage() {
+  for (bool windowed : {false, true}) {
+    for (bool clear : {false, true}) {
+      for (bool stop : {false, true}) {
+        for (bool detach : {false, true}) {
+          FakeBus bus;
+          SSD1315::SSD1315 display;
+          auto cfg = makeConfig(bus);
+          cfg.clearOnBegin = clear;
+          if (windowed) cfg.pageBufferPages = 1;
+          TEST_ASSERT_TRUE(display.begin(cfg).ok());
+          // A fresh object can start with three commands even on unwritten RAM.
+          assertScrollAfterInitialize(display, bus, false);
+          if (stop) TEST_ASSERT_TRUE(display.stopScroll().ok());
+          bus.clearTransactions();
+          auto invalid = cfg;
+          invalid.i2cWrite = nullptr;
+          TEST_ASSERT_EQUAL(SSD1315::Err::INVALID_CONFIG, display.begin(invalid).code);
+          TEST_ASSERT_EQUAL(!stop, display.getSettings().scrollActive);
+          if (detach) display.detach();
+          TEST_ASSERT_EQUAL_UINT32(0, bus.transactionCount);
+          TEST_ASSERT_TRUE(display.begin(cfg).ok());
+          const bool resynced = clear && !windowed;
+          TEST_ASSERT_EQUAL_UINT32(resynced ? 1024 : 0, countDataPayloadBytes(bus, 0));
+          assertScrollAfterInitialize(display, bus, !resynced);
+        }
+      }
+    }
+  }
+}
+
+void test_page_scroll_replacement_requires_stop_and_every_window() {
+  FakeBus bus;
+  SSD1315::SSD1315 display;
+  SSD1315::Config cfg = makeConfig(bus);
+  cfg.pageBufferPages = 3;
+  TEST_ASSERT_TRUE(display.begin(cfg).ok());
+  TEST_ASSERT_TRUE(display.startHorizontalScroll(false, 0, 7).ok());
+  bus.clearTransactions();
+  const auto speed = SSD1315::ScrollSpeed::FRAMES_5;
+  TEST_ASSERT_EQUAL(SSD1315::Err::STATE_ERROR, display.startVerticalScrollOperation(
+      operationOptions(1), false, 0, 7, speed, 1).code);
+  TEST_ASSERT_EQUAL(SSD1315::Err::STATE_ERROR,
+                    display.startVerticalScroll(false, 0, 7, speed, 1).code);
+  TEST_ASSERT_EQUAL(SSD1315::Err::STATE_ERROR, display.startHorizontalScroll(true, 0, 7).code);
+  TEST_ASSERT_TRUE(display.getSettings().scrollActive);
+  TEST_ASSERT_EQUAL_UINT32(0, bus.transactionCount);
+  TEST_ASSERT_TRUE(display.stopScroll().ok());
+  TEST_ASSERT_EQUAL(SSD1315::Err::STATE_ERROR, display.startHorizontalScroll(true, 0, 7).code);
+  TEST_ASSERT_EQUAL_UINT32(1, bus.transactionCount);
+  TEST_ASSERT_TRUE(display.requestFlush().ok());
+  drainFlush(display, bus);
+  bus.clearTransactions();
+  TEST_ASSERT_EQUAL(SSD1315::Err::STATE_ERROR, display.startHorizontalScroll(true, 0, 7).code);
+  TEST_ASSERT_EQUAL_UINT32(0, bus.transactionCount);
+  renderCompletePageFrame(display, bus, 10);
+  bus.clearTransactions();
+  TEST_ASSERT_TRUE(display.startVerticalScroll(false, 0, 7, speed, 1).ok());
+  TEST_ASSERT_EQUAL_UINT32(3, bus.transactionCount);
+}
+
+void test_scroll_replacement_rejects_starting_and_preserves_sleep() {
+  FakeBus bus;
+  SSD1315::SSD1315 display;
+  SSD1315::Config cfg = makeConfig(bus);
+  cfg.displayOnDelayMs = 10;
+  TEST_ASSERT_TRUE(display.begin(cfg).ok());
+  TEST_ASSERT_TRUE(display.startHorizontalScroll(false, 0, 7).ok());
+  TEST_ASSERT_TRUE(display.setSleep(true).ok());
+  TEST_ASSERT_TRUE(display.setSleep(false).ok());
+  TEST_ASSERT_EQUAL(SSD1315::PanelPowerState::STARTING, display.getSettings().panelPowerState);
+  bus.clearTransactions();
+  TEST_ASSERT_EQUAL(SSD1315::Err::PANEL_NOT_READY, display.startHorizontalScroll(true, 0, 7).code);
+  TEST_ASSERT_EQUAL(SSD1315::Err::PANEL_NOT_READY, display.startVerticalScroll(
+      false, 0, 7, SSD1315::ScrollSpeed::FRAMES_5, 1).code);
+  TEST_ASSERT_EQUAL_UINT32(0, bus.transactionCount);
+  TEST_ASSERT_TRUE(display.getSettings().scrollActive);
+  TEST_ASSERT_TRUE(display.setSleep(true).ok());
+  bus.clearTransactions();
+  TEST_ASSERT_TRUE(display.startHorizontalScroll(true, 0, 7).ok());
+  TEST_ASSERT_EQUAL_UINT32(1024, countDataPayloadBytes(bus, 0));
+  TEST_ASSERT_FALSE(logContainsCommand(bus, 0xAF));
+  TEST_ASSERT_EQUAL(SSD1315::PanelPowerState::OFF, display.getSettings().panelPowerState);
+  TEST_ASSERT_TRUE(display.getSettings().sleeping);
+}
+
+void test_selftest_waits_for_wake_guard_before_scroll_restart() {
+  FakeBus bus;
+  SSD1315::SSD1315 display;
+  auto cfg = makeConfig(bus);
+  cfg.displayOnDelayMs = 100;
+  TEST_ASSERT_TRUE(display.begin(cfg).ok());
+  TEST_ASSERT_TRUE(display.setSleep(true).ok());
+  TEST_ASSERT_TRUE(display.setSleep(false).ok());
+  TEST_ASSERT_EQUAL(SSD1315::PanelPowerState::STARTING, display.panelPowerState());
+  const uint32_t wakeMs = bus.nowMs;
+  bus.clearTransactions();
+  TEST_ASSERT_TRUE(display.waitFlush(wakeMs).ok());
+  TEST_ASSERT_TRUE(bus.nowMs - wakeMs >= 100);
+  TEST_ASSERT_EQUAL_UINT32(0, bus.transactionCount);
+  TEST_ASSERT_EQUAL(SSD1315::PanelPowerState::ON, display.panelPowerState());
+  const auto speed = SSD1315::ScrollSpeed::FRAMES_5;
+  TEST_ASSERT_TRUE(display.startHorizontalScroll(false, 0, 7, speed).ok());
+  bus.nowMs += 20;
+  TEST_ASSERT_TRUE(display.stopScroll().ok());
+  bus.clearTransactions();
+  TEST_ASSERT_TRUE(display.startVerticalScroll(true, 0, 7, speed, 1).ok());
+  const uint8_t setup[] = {0x00, 0x2A, 1, 0, 6, 7, 1, 0, 0x7F};
+  assertScrollRewrite(bus, display.getBuffer(), setup, sizeof(setup));
+  TEST_ASSERT_TRUE(display.stopScroll().ok());
+  TEST_ASSERT_EQUAL_UINT32(0, display.totalFailures());
 }
 
 void test_vertical_scroll_offset_valid_for_default_area() {
@@ -3395,6 +4062,7 @@ void test_all_cooperative_operations_respect_one_transaction_and_byte_budget() {
       static_cast<uint8_t>(result.kind));
   TEST_ASSERT_EQUAL_UINT16(3, result.transactionCount);
 
+  bus.clearTransactions();  // Both one-byte full-frame transfers need separate logs.
   TEST_ASSERT_TRUE(display.startVerticalScrollOperation(
       operationOptions(7), false, 0, 7,
       SSD1315::ScrollSpeed::FRAMES_64, 1).ok());
@@ -3403,7 +4071,8 @@ void test_all_cooperative_operations_respect_one_transaction_and_byte_budget() {
   TEST_ASSERT_EQUAL_UINT8(
       static_cast<uint8_t>(SSD1315::OperationKind::VERTICAL_SCROLL),
       static_cast<uint8_t>(result.kind));
-  TEST_ASSERT_EQUAL_UINT16(3, result.transactionCount);
+  TEST_ASSERT_EQUAL_UINT16(3 + 8 * (2 + 128), result.transactionCount);
+  TEST_ASSERT_EQUAL_UINT32(1024, result.bytesCompleted);
 
   TEST_ASSERT_TRUE(display.startShutdown(operationOptions(8)).ok());
   TEST_ASSERT_TRUE(display.pollOperation(bus.nowMs, 1, 1).inProgress());
@@ -5728,7 +6397,21 @@ int main(int, char**) {
   RUN_TEST(test_recover_then_clear_resyncs_control_and_gddram_state);
   RUN_TEST(test_display_control_failures_mark_dirty_and_recover_clears);
   RUN_TEST(test_flush_status_error_is_independent_from_direct_command_error);
+  RUN_TEST(test_start_line_covers_shown_ram_rows_or_rejects_before_rebinding);
+  RUN_TEST(test_scroll_area_uses_the_activated_vertical_offset);
   RUN_TEST(test_scroll_commands_send_expected_byte_sequences);
+  RUN_TEST(test_scroll_replacement_rewrites_frame_before_setup_in_both_directions);
+  RUN_TEST(test_scroll_replacement_fault_at_every_transfer_preserves_progress_and_retry);
+  RUN_TEST(test_scroll_stop_and_initialize_faults_preserve_only_known_ram_state);
+  RUN_TEST(test_scroll_rewrite_flush_timeout_deadline_and_cancel);
+  RUN_TEST(test_scroll_rewrite_requires_coverage_but_allows_new_drawing);
+  RUN_TEST(test_scroll_restart_after_stop_or_initialize_requires_one_full_rewrite);
+  RUN_TEST(test_vertical_activation_fault_guards_area_only_if_scroll_may_be_running);
+  RUN_TEST(test_vertical_activation_fault_rewrite_after_initialize_only);
+  RUN_TEST(test_scroll_rewrite_survives_begin_and_detach_until_frame_coverage);
+  RUN_TEST(test_page_scroll_replacement_requires_stop_and_every_window);
+  RUN_TEST(test_scroll_replacement_rejects_starting_and_preserves_sleep);
+  RUN_TEST(test_selftest_waits_for_wake_guard_before_scroll_restart);
   RUN_TEST(test_vertical_scroll_offset_valid_for_default_area);
   RUN_TEST(test_vertical_scroll_offset_rejected_for_small_scroll_area);
   RUN_TEST(test_vertical_scroll_invalid_params_preserve_existing_scroll_state);

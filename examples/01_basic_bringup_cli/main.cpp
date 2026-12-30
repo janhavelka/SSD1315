@@ -1034,10 +1034,11 @@ void runSelfTest() {
   }
 
   st = display.setSleep(false);
-  reportCheck("setSleep(false)", st.ok(), st.ok() ? "" : SSD1315::toString(st.code));
   if (st.ok()) {
     gSleepEnabled = false;
+    st = display.waitFlush(millis());
   }
+  reportCheck("setSleep(false)", st.ok(), st.ok() ? "" : SSD1315::toString(st.code));
 
   st = display.setAllPixelsOn(false);
   reportCheck("setAllPixelsOn(false)", st.ok(), st.ok() ? "" : SSD1315::toString(st.code));
@@ -1851,9 +1852,7 @@ void loop() {
               static_cast<uint8_t>(startPage),
               static_cast<uint8_t>(endPage),
               speed);
-          if (st.ok()) {
-            gScrollActive = true;
-          }
+          gScrollActive = display.getSettings().scrollActive;
           printStatusResult("scrollh", st);
         }
       }
@@ -1886,9 +1885,7 @@ void loop() {
               static_cast<uint8_t>(endPage),
               speed,
               static_cast<uint8_t>(offset));
-          if (st.ok()) {
-            gScrollActive = true;
-          }
+          gScrollActive = display.getSettings().scrollActive;
           printStatusResult("scrollv", st);
         }
       }

@@ -13,6 +13,18 @@ later removed. Use [README.md](README.md) for current contracts and
 
 ### Changed
 
+- Reject a nonzero `startLine` for panels shorter than 64 rows with
+  `INVALID_CONFIG` before I2C because it exposes unbuffered RAM rows.
+  Use zero on shorter panels. A 64-row panel still accepts 0..63.
+- Rewrite the full frame when a full-buffer scroll start replaces an active
+  scroll or follows a stop without a full flush. The requirement survives `begin()`,
+  `attach()` and `detach()` on the same object and panel. An initial start
+  without a pending rewrite still uses three transfers. Budget up to
+  `3 + (height/8)*(2 + 128)` callbacks for a blocking full-buffer start.
+  During the power-on guard, a full-buffer start that needs a rewrite returns
+  `PANEL_NOT_READY`. Keep polling or call `waitFlush()` until the panel is ON,
+  then retry. Page-buffer replacement returns `STATE_ERROR`. Call
+  `stopScroll()` and complete a new iteration, writing every window.
 - Rename the native ESP-IDF example initializer to
   `initIdfI2c(sda, scl, freq, address)` with explicit arguments and remove its
   unused timeout parameter. Initialization allocates resources;
@@ -27,6 +39,14 @@ later removed. Use [README.md](README.md) for current contracts and
 
 ### Fixed
 
+- Treat a scroll as running if activation ends with a timeout, data NACK or
+  bus error. `setVerticalScrollArea()` returns `INVALID_CONFIG` if `scrollRows`
+  is at or below the vertical offset of a scroll that is or may be running.
+  Choose more rows or stop the scroll first.
+- Clear `gddramSynchronized` when a stop may have interrupted an active scroll.
+  The Arduino CLI refreshes its scroll status after `scrollh` and `scrollv`
+  and waits for the power-on guard in selftest. A failed rewrite leaves
+  scrolling stopped. Check the result before retrying.
 - Fix `fillCircle()` leaving the leftmost pixel unchanged when drawing or
   erasing circles with radii 1–3.
 - Use the driver's canonical error names in Arduino diagnostics so codes such

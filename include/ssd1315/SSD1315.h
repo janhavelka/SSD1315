@@ -50,8 +50,8 @@ enum class OperationKind : uint8_t {
   WAKE,       ///< Send DISPLAY_ON and observe the configured non-I2C delay.
   RESYNC,     ///< Initialize off, transfer a full frame, then display it.
   SHUTDOWN,   ///< Display off and disable the configured internal charge pump.
-  HORIZONTAL_SCROLL, ///< Deactivate, configure, and activate horizontal scroll.
-  VERTICAL_SCROLL    ///< Deactivate, configure, and activate vertical scroll.
+  HORIZONTAL_SCROLL, ///< Deactivate, rewrite if needed, configure and activate horizontal scroll.
+  VERTICAL_SCROLL    ///< Deactivate, rewrite if needed, configure and activate vertical scroll.
 };
 
 /** @brief Observable phase within a cooperative panel operation. */
@@ -370,9 +370,13 @@ class SSD1315 {
    * @param endPage Last scrolling page, range [startPage..(height/8)-1].
    * @param speed Controller frame interval.
    * @return Ok on zero-I2C admission or a validation/state error.
-   * @note Polls through exactly three one-callback phases: deactivate, one
-   *       complete setup transaction, and activate. Requires a 128-column
-   *       panel and Config::maxWriteBytes >= 8.
+   * @note Requires 128 columns and Config::maxWriteBytes >= 8. Deactivation,
+   *       setup and activation take three callbacks. Replacing an active
+   *       scroll or restarting before a full rewrite adds a full flush
+   *       before setup. At most `3 + (height/8)*(2 + 128)` callbacks in total.
+   * @note A rewrite requires modeled power ON or OFF (PANEL_NOT_READY otherwise).
+   *       In page-buffer mode, stop and rewrite every window first (STATE_ERROR).
+   *       Poll budgets, the deadline and Config::flushTimeoutMs apply.
    * @note Returns BUSY while page iteration is active.
    */
   Status startHorizontalScrollOperation(
@@ -388,8 +392,13 @@ class SSD1315 {
    * @param speed Controller frame interval.
    * @param verticalOffset Vertical step, range [0..scrollRows-1].
    * @return Ok on zero-I2C admission or a validation/state error.
-   * @note Polls through exactly three one-callback phases. Requires a
-   *       128-column panel and Config::maxWriteBytes >= 9.
+   * @note Requires 128 columns and Config::maxWriteBytes >= 9. Deactivation,
+   *       setup and activation take three callbacks. Replacing an active
+   *       scroll or restarting before a full rewrite adds a full flush
+   *       before setup. At most `3 + (height/8)*(2 + 128)` callbacks in total.
+   * @note A rewrite requires modeled power ON or OFF (PANEL_NOT_READY otherwise).
+   *       In page-buffer mode, stop and rewrite every window first (STATE_ERROR).
+   *       Poll budgets, the deadline and Config::flushTimeoutMs apply.
    * @note Returns BUSY while page iteration is active.
    */
   Status startVerticalScrollOperation(
@@ -491,6 +500,10 @@ class SSD1315 {
    * @note No hidden probe is performed. A transport address NACK remains an
    *       initialization result and the validated binding is retained.
    * @note Resets runtime effects and the scroll area as in startInitialize().
+   * @note Scroll history covers one object and one panel with unchanged width
+   *       and height. If the MCU resets, you replace the object or you bind it
+   *       to another panel or size in between, write a full frame before the
+   *       first scroll unless begin() did so.
    * @deprecated Prefer attach() and explicit cooperative operations for shared
    *             buses.
    */
@@ -1448,20 +1461,26 @@ class SSD1315 {
    * @param speed Scroll speed (frames per step)
    * @return Status Ok on success.
    *
-   * @note Deactivates any prior scroll before setup. If a prior scroll was
-   *       active, the framebuffer is marked dirty because controller RAM must
-   *       be rewritten after scroll is stopped.
+   * @note Replacing an active scroll or restarting before a full rewrite
+   *       flushes the full frame before setup. A failed rewrite leaves scrolling
+   *       stopped. In page-buffer mode, stop and rewrite every window first.
    * @note While scrolling is active, framebuffer flush is blocked to avoid RAM
    *       writes during SSD1315 scroll mode.
    * @note Hardware scroll is currently supported only for 128-column panels.
    *       Non-128-wide configs return UNSUPPORTED for scroll setup.
    * @note Returns BUSY before I2C while page iteration is active.
+   * @note If a rewrite is required, this call returns STATE_ERROR in page-buffer
+   *       mode or PANEL_NOT_READY in full-buffer mode when modeled panel power
+   *       is neither ON nor OFF. Both refusals occur before I2C and leave any
+   *       running scroll unchanged.
    * @note Requires Config::maxWriteBytes >= 8 so the complete setup command
    *       and arguments remain in one physical transaction.
-   * @warning Bounded blocking advanced compatibility API: up to three
-   *          sequential attempts, each bounded by Config::i2cTimeoutMs, with
-   *          no request identity, deadline, or cancellation. External owners
-   *          should use startHorizontalScrollOperation().
+   * @warning This blocking call uses three callbacks without a rewrite and up
+   *          to `3 + (height/8)*(2 + 128)` with one. Enforcing the elapsed
+   *          Config::flushTimeoutMs limit requires an advancing Config::nowMs.
+   *          Without it, the callback count and Config::i2cTimeoutMs per callback
+   *          still bound the call. Use startHorizontalScrollOperation() for
+   *          caller-controlled request IDs, deadlines and cancellation.
    */
   Status startHorizontalScroll(bool left, uint8_t startPage, uint8_t endPage,
                                ScrollSpeed speed = ScrollSpeed::FRAMES_5);
@@ -1480,17 +1499,26 @@ class SSD1315 {
    *       column range 0..127 and one-column horizontal offset.
    * @note verticalOffset must be less than the currently configured vertical
    *       scroll area row count. Default area is the full display height.
+   * @note Replacing an active scroll or restarting before a full rewrite
+   *       flushes the full frame before setup. A failed rewrite leaves scrolling
+   *       stopped. In page-buffer mode, stop and rewrite every window first.
    * @note Hardware scroll is currently supported only for 128-column panels.
    *       Non-128-wide configs return UNSUPPORTED for scroll setup.
    * @note Returns BUSY before I2C while page iteration is active.
+   * @note If a rewrite is required, this call returns STATE_ERROR in page-buffer
+   *       mode or PANEL_NOT_READY in full-buffer mode when modeled panel power
+   *       is neither ON nor OFF. Both refusals occur before I2C and leave any
+   *       running scroll unchanged.
    * @note Requires Config::maxWriteBytes >= 9 so the complete setup command
    *       and arguments remain in one physical transaction.
    * @note While scrolling is active, framebuffer flush is blocked to avoid RAM
    *       writes during SSD1315 scroll mode.
-   * @warning Bounded blocking advanced compatibility API: up to three
-   *          sequential attempts, each bounded by Config::i2cTimeoutMs, with
-   *          no request identity, deadline, or cancellation. External owners
-   *          should use startVerticalScrollOperation().
+   * @warning This blocking call uses three callbacks without a rewrite and up
+   *          to `3 + (height/8)*(2 + 128)` with one. Enforcing the elapsed
+   *          Config::flushTimeoutMs limit requires an advancing Config::nowMs.
+   *          Without it, the callback count and Config::i2cTimeoutMs per callback
+   *          still bound the call. Use startVerticalScrollOperation() for
+   *          caller-controlled request IDs, deadlines and cancellation.
    */
   Status startVerticalScroll(bool left, uint8_t startPage, uint8_t endPage,
                              ScrollSpeed speed, uint8_t verticalOffset);
@@ -1500,10 +1528,13 @@ class SSD1315 {
    *
    * @return Status Ok on success.
    *
-   * @note On success after an active scroll, all framebuffer pages are marked
-   *       dirty. Page iteration ends; restart it to rewrite every window in
-   *       page-buffer mode. No flush is admitted by this call. Explicitly
-   *       flush the full buffer or render/flush every page window before wake.
+   * @note One command stops scrolling without flushing. Stopping an active
+   *       scroll marks the buffer dirty and ends page iteration. Rewrite the
+   *       full frame before wake or another scroll. A full-buffer scroll start
+   *       can do this for you. In page-buffer mode, render and flush every
+   *       window in a new iteration. clearDirty() cannot replace a rewrite.
+   * @note No I2C on refusal. Otherwise, at most one synchronous I2C callback
+   *       bounded by Config::i2cTimeoutMs, with no retry.
    */
   Status stopScroll();
 
@@ -1515,11 +1546,15 @@ class SSD1315 {
    * @return Status Ok on success.
    *
    * @note Vertical scroll setup validates its offset against this cached area.
+   *       During scrolling, `scrollRows` must exceed the active vertical
+   *       offset. Otherwise INVALID_CONFIG leaves the area unchanged without I2C.
    * @note `scrollRows` must be nonzero, `topFixedRows + scrollRows` must not
    *       exceed panel height, and Config::startLine must be less than
    *       `scrollRows`, as required by the SSD1315 vertical-scroll command.
    *       A successful initialize/resync operation resets the area to full
    *       height; begin()/recover() are the blocking compatibility paths.
+   * @note No I2C on refusal. Otherwise, at most one synchronous I2C callback
+   *       bounded by Config::i2cTimeoutMs, with no retry.
    */
   Status setVerticalScrollArea(uint8_t topFixedRows, uint8_t scrollRows);
 
@@ -1694,7 +1729,7 @@ class SSD1315 {
   void _markRawCommandFailure(const Status& st);
   void _invalidateModeledPanelPower();
   void _clearControlStateDirty();
-  void _onScrollDeactivated();
+  void _onScrollDeactivateResult(const Status& st);
   void _resetRuntimeState();
   Status _validateConfig(const Config& config, size_t& requiredBufferSize) const;
   Status _startOperation(OperationKind kind, const OperationOptions& options);
@@ -1739,6 +1774,8 @@ class SSD1315 {
   bool _sleeping = true;
   bool _allPixelsOn = false;
   bool _scrollActive = false;
+  uint8_t _activeScrollVerticalOffset = 0;
+  bool _scrollRewriteRequired = false;  ///< Active scroll stopped since the last full frame.
 
   // Buffer
   uint8_t* _buffer = nullptr;

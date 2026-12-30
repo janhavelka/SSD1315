@@ -166,6 +166,24 @@ def main() -> int:
         if token not in idf_main:
             fail(f"IDF CLI implementation missing token: {token}")
 
+    # A scroll rewrite needs the wake guard to finish. The later rectangle
+    # flush cannot satisfy this check.
+    selftest = re.search(r"(?ms)^void runSelfTest\(\)\s*\{(.*?)^\}", arduino_cli)
+    if selftest is None:
+        fail("Arduino CLI must define runSelfTest()")
+    body = selftest.group(1)
+    first_scroll = re.search(r"display\.start(?:Horizontal|Vertical)Scroll\s*\(", body)
+    if first_scroll is None:
+        fail("Arduino runSelfTest() must exercise scrolling")
+    if re.search(
+        r"(?m)^[ \t]*st = display\.setSleep\(false\);\s*"
+        r"if \(st\.ok\(\)\)\s*\{\s*(?:gSleepEnabled = false;\s*)?"
+        r"st = display\.waitFlush\(millis\(\)\);\s*\}\s*"
+        r'reportCheck\("setSleep\(false\)", st\.ok\(\),',
+        body[:first_scroll.start()],
+    ) is None:
+        fail("Arduino runSelfTest() must report waitFlush status after a successful wake and before scrolling")
+
     # Remap commands require a rewrite. A successful setter must not be the
     # final status before the CLI accepts another command (especially wake).
     flip_helper = re.search(

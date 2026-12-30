@@ -456,14 +456,28 @@ them after a successful resync if required.
 
 `width` 1..128; `height` a multiple of 8 within the 16..64 MUX range;
 `i2cAddress` `0x3C`/`0x3D`; `contrast` `0x01`..`0xFF`; `prechargePhase1/2`
-1..15; `clockDivide` 1..16; `oscFrequency` 0..15; `displayOffset` 0..63;
-`startLine` < `height`; enum-typed `comPins`, `chargePumpVoltage`, `iref`,
-`vcomh`; scroll pages `0 <= start <= end < height/8`; vertical scroll offset 0..63
-and less than the cached scroll-area rows; `0xA3` arguments
-`topFixedRows + scrollRows <= height`, `scrollRows > 0`, and
-`startLine < scrollRows`. Hardware scroll helpers require a 128-column
-configuration because they send columns `0x00`..`0x7F`. Raw passthrough
-(`sendCommand*`) is not validated against the command table.
+1..15; `clockDivide` 1..16; `oscFrequency` 0..15; `displayOffset` 0..63.
+The driver checks the enum values for `comPins`, `chargePumpVoltage`, `iref`
+and `vcomh`.
+
+- A 64-row panel accepts `startLine` 0..63. Shorter
+  panels require zero. Visible RAM rows wrap at 64 and the driver writes
+  only rows 0 through `height - 1`. The COM offset does not change those
+  RAM rows (Appendix IV §§1.2.5–1.2.6 and Table 1-4, PDF pp. 49–51).
+- Scroll pages satisfy `0 <= start <= end < height/8`.
+  The vertical offset is 0..63 and less than the cached scroll-area height.
+  For `0xA3`, require `topFixedRows + scrollRows <= height` and
+  `startLine < scrollRows`. The row count must also exceed the active
+  vertical offset (Table 1-1, notes 2 and 3a, PDF pp. 42–43).
+- Hardware scroll requires 128 columns (`0x00`..`0x7F`).
+  After `0x2E` stops an active scroll, the driver requires a full rewrite
+  before setup and `0x2F`. RAM access is prohibited during scrolling
+  (Table 1-1 and §§1.3.3–1.3.4, PDF pp. 43 and 58). A pending rewrite
+  requires a full buffer and modeled power ON or OFF for the scroll operation
+  to perform it.
+  With a page buffer, stop and rewrite every window before restarting.
+
+Raw passthrough (`sendCommand*`) bypasses command-table validation.
 
 ### Deviations from the module code
 

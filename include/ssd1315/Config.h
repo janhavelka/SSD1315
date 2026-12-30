@@ -380,10 +380,9 @@ struct Config {
   ///       horizontal GDDRAM column offset for a narrow module.
   uint8_t displayOffset = 0;
 
-  /// @brief Display start line [0..height-1]. Default: 0.
-  /// @note Maps to command 0x40-0x7F. Sets RAM line shown at row 0.
-  /// @note The height bound keeps the initialized full-height vertical-scroll
-  ///       area compliant with the SSD1315 startLine < scrollRows constraint.
+  /// @brief First visible RAM row (0x40-0x7F). Defaults to 0.
+  /// @note A 64-row panel accepts 0..63. Shorter panels require 0 because
+  ///       the driver writes only RAM rows 0 through height - 1.
   uint8_t startLine = 0;
 
   // ========== Externally managed buffer (advanced) ==========

@@ -558,7 +558,10 @@ void SSD1315::_resetRuntimeState() {
   _initialized = false;
   _sleeping = true;
   _allPixelsOn = false;
+  // A local reset cannot stop a scroll or satisfy a pending RAM rewrite.
+  _scrollRewriteRequired = _scrollRewriteRequired || _scrollActive;
   _scrollActive = false;
+  _activeScrollVerticalOffset = 0;
 
   _buffer = nullptr;
   _ownsBuffer = false;
@@ -689,13 +692,13 @@ Status SSD1315::_validateConfig(const Config& config,
   if (config.contrast < cmd::CONTRAST_MIN) {
     return Error(Err::INVALID_CONFIG, "contrast must be 1..255");
   }
+  if (config.height < MAX_HEIGHT && config.startLine != 0) {
+    return Error(Err::INVALID_CONFIG,
+                 "startLine must be 0 for panels under 64 rows");
+  }
   if (config.displayOffset > 63 || config.startLine > 63) {
     return Error(Err::INVALID_CONFIG,
                  "displayOffset/startLine must be 0..63");
-  }
-  if (config.startLine >= config.height) {
-    return Error(Err::INVALID_CONFIG,
-                 "startLine must be less than panel height");
   }
   if (config.i2cTimeoutMs == 0) {
     return Error(Err::INVALID_CONFIG, "i2cTimeoutMs must be > 0");
@@ -822,18 +825,16 @@ Status SSD1315::_startOperation(OperationKind kind,
     return Error(Err::INVALID_CONFIG,
                  "requestId must be nonzero and differ from prior request");
   }
-  if (_inPageIteration &&
-      (kind == OperationKind::HORIZONTAL_SCROLL ||
-       kind == OperationKind::VERTICAL_SCROLL)) {
+  const bool scroll = kind == OperationKind::HORIZONTAL_SCROLL ||
+                      kind == OperationKind::VERTICAL_SCROLL;
+  if (scroll && _inPageIteration) {
     return Error(Err::BUSY, "finish page iteration before starting scroll");
   }
   if (kind != OperationKind::INITIALIZE && kind != OperationKind::RESYNC &&
       kind != OperationKind::SHUTDOWN && !_initialized) {
     return Error(Err::NOT_INITIALIZED, "controller not initialized");
   }
-  if ((kind == OperationKind::FLUSH || kind == OperationKind::WAKE ||
-       kind == OperationKind::HORIZONTAL_SCROLL ||
-       kind == OperationKind::VERTICAL_SCROLL) &&
+  if ((kind == OperationKind::FLUSH || kind == OperationKind::WAKE || scroll) &&
       _controlStateDirty) {
     return Error(Err::CONTROL_STATE_UNKNOWN,
                  "panel state unknown; resync required");
@@ -848,7 +849,12 @@ Status SSD1315::_startOperation(OperationKind kind,
     return Error(Err::STATE_ERROR,
                  "wake requires synchronized clean GDDRAM");
   }
-  if (kind == OperationKind::FLUSH &&
+  const bool rewrite = scroll && (_scrollActive || _scrollRewriteRequired);
+  if (rewrite && isPageBufferMode()) {
+    return Error(Err::STATE_ERROR,
+                 "stop the scroll and rewrite every window first");
+  }
+  if ((kind == OperationKind::FLUSH || rewrite) &&
       _panelPowerState != PanelPowerState::ON &&
       _panelPowerState != PanelPowerState::OFF) {
     return Error(Err::PANEL_NOT_READY,
@@ -1009,7 +1015,9 @@ Status SSD1315::_sendInitStep(uint8_t step) {
           cmd::SET_CHARGE_PUMP,
           static_cast<uint8_t>(_config.chargePumpVoltage),
           cmd::SCROLL_DEACTIVATE};
-      return _sendCommandList(commands, sizeof(commands));
+      Status st = _sendCommandList(commands, sizeof(commands));
+      _onScrollDeactivateResult(st);
+      return st;
     }
     case 14: {
       const uint8_t commands[3] = {
@@ -1052,7 +1060,6 @@ Status SSD1315::_pollInitializePhase() {
   _initialized = true;
   _sleeping = true;
   _allPixelsOn = false;
-  _scrollActive = false;
   _verticalScrollRows = _config.height;
   _panelPowerState = PanelPowerState::OFF;
   _powerState = PowerState::OFF;
@@ -1117,8 +1124,7 @@ Status SSD1315::_failOperation(const Status& status, EffectState effect,
       _operation.phase == OperationPhase::SET_COL_ADDR ||
       _operation.phase == OperationPhase::SET_PAGE_ADDR ||
       _operation.phase == OperationPhase::SEND_DATA;
-  if ((_operation.kind == OperationKind::FLUSH ||
-       _operation.kind == OperationKind::RESYNC) && operationIsInFlushPhase) {
+  if (operationIsInFlushPhase) {
     // Cancellation/deadline expiry can bypass _failFlush(). An incomplete
     // baseline must be rebuilt by the next explicitly admitted full rewrite.
     if (isFlushing() && !_gddramSynchronized && !isPageBufferMode()) {
@@ -1292,6 +1298,13 @@ Status SSD1315::pollOperation(uint32_t nowMs, uint8_t maxTransactions,
           _finishOperation();
           return Ok();
         }
+        if (_operation.kind == OperationKind::HORIZONTAL_SCROLL ||
+            _operation.kind == OperationKind::VERTICAL_SCROLL) {
+          // The scroll owns the flush outcome even if setup or activation fails.
+          _flushAccounted = true;
+          _operation.phase = OperationPhase::SCROLL_CONFIGURE;
+          continue;
+        }
         _operation.phase = OperationPhase::DISPLAY_ON;
         if (transactionsLeft == 0) {
           return Error(Err::IN_PROGRESS, "display-on pending");
@@ -1397,13 +1410,21 @@ Status SSD1315::pollOperation(uint32_t nowMs, uint8_t maxTransactions,
         Status st = _sendCommand(cmd::SCROLL_DEACTIVATE);
         _operation.transactionCount++;
         --transactionsLeft;
+        _onScrollDeactivateResult(st);
         if (!st.ok()) {
           _markControlStateDirty(st);
           return _failOperation(
               st, _effectForFailure(st, _operation.transactionCount > 1));
         }
-        _onScrollDeactivated();
         _operation.effect = EffectState::PARTIAL;
+        if (_scrollRewriteRequired) {
+          Status flushStart = _requestFlushInternal();
+          if (!flushStart.ok()) {
+            return _failOperation(flushStart, EffectState::PARTIAL);
+          }
+          _syncOperationFromFlush();
+          continue;
+        }
         _operation.phase = OperationPhase::SCROLL_CONFIGURE;
         if (transactionsLeft == 0) {
           return Error(Err::IN_PROGRESS, "scroll setup pending");
@@ -1412,6 +1433,11 @@ Status SSD1315::pollOperation(uint32_t nowMs, uint8_t maxTransactions,
       }
 
       case OperationPhase::SCROLL_CONFIGURE: {
+        if (_scrollRewriteRequired) {
+          return _failOperation(Error(Err::STATE_ERROR,
+                                      "scroll requires a complete frame rewrite"),
+                                EffectState::PARTIAL, OperationState::FAILED, false);
+        }
         if (transactionsLeft == 0) {
           return Error(Err::IN_PROGRESS, "scroll setup waiting for budget");
         }
@@ -1463,11 +1489,17 @@ Status SSD1315::pollOperation(uint32_t nowMs, uint8_t maxTransactions,
         }
         Status st = _sendCommand(cmd::SCROLL_ACTIVATE);
         _operation.transactionCount++;
+        const EffectState effect = st.ok() ? EffectState::CONFIRMED
+                                           : _effectForFailure(st, true);
+        if (effect == EffectState::CONFIRMED || effect == EffectState::INDETERMINATE) {
+          // A lost acknowledgement can leave the requested scroll running.
+          _activeScrollVerticalOffset = _operationScrollVerticalOffset;
+          _scrollActive = true;
+        }
         if (!st.ok()) {
           _markControlStateDirty(st);
-          return _failOperation(st, _effectForFailure(st, true));
+          return _failOperation(st, effect);
         }
-        _scrollActive = true;
         _finishOperation();
         return Ok();
       }
@@ -2215,6 +2247,7 @@ Status SSD1315::_pollFlushInternal(uint32_t nowMs, uint8_t maxInstructions,
             // Every byte has a baseline. Generation changes remain dirty and
             // must still be flushed before snapshots/wake report synchronization.
             _gddramSynchronized = true;
+            _scrollRewriteRequired = false;
           }
           if (!_inPageIteration && !_operationActive()) {
             _updateHealth(Ok());
@@ -2757,6 +2790,7 @@ bool SSD1315::nextPage() {
       _currentBufferPage = 0;
       _flushState = FlushState::IDLE;
       _gddramSynchronized = true;
+      _scrollRewriteRequired = false;
       return false;
     }
 
@@ -3496,15 +3530,26 @@ Status SSD1315::startVerticalScroll(bool left, uint8_t startPage, uint8_t endPag
   return st.ok() ? _runBlockingAdmittedOperation() : st;
 }
 
-void SSD1315::_onScrollDeactivated() {
+void SSD1315::_onScrollDeactivateResult(const Status& st) {
+  if (!st.ok()) {
+    // A possible stop invalidates the baseline even if scrolling may continue.
+    if (_scrollActive && _effectForFailure(st, false) == EffectState::INDETERMINATE) {
+      _gddramSynchronized = false;
+    }
+    return;
+  }
   // The controller rotated GDDRAM while scroll was active, so the complete-
   // frame baseline is no longer known even for pages outside a RAM window.
   if (_scrollActive) {
+    _scrollRewriteRequired = true;
     _gddramSynchronized = false;
     _inPageIteration = false;
+    _scrollActive = false;
+  }
+  if (_scrollRewriteRequired) {
+    // A previous stop may have been followed by clearDirty() or a partial flush.
     markAllDirty();
   }
-  _scrollActive = false;
 }
 
 Status SSD1315::stopScroll() {
@@ -3512,10 +3557,9 @@ Status SSD1315::stopScroll() {
   if (!admission.ok()) return admission;
   if (!_initialized) return Error(Err::NOT_INITIALIZED, "not initialized");
   Status st = _sendCommand(cmd::SCROLL_DEACTIVATE);
+  _onScrollDeactivateResult(st);
   if (!st.ok()) {
     _markControlStateDirty(st);
-  } else {
-    _onScrollDeactivated();
   }
   return st;
 }
@@ -3525,6 +3569,7 @@ Status SSD1315::setVerticalScrollArea(uint8_t topFixedRows, uint8_t scrollRows) 
   if (!admission.ok()) return admission;
   if (!_initialized) return Error(Err::NOT_INITIALIZED, "not initialized");
   if (scrollRows == 0 || _config.startLine >= scrollRows ||
+      (_scrollActive && _activeScrollVerticalOffset >= scrollRows) ||
       static_cast<uint16_t>(topFixedRows) + scrollRows > _config.height) {
     return Error(Err::INVALID_CONFIG, "invalid scroll area");
   }
