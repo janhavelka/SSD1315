@@ -51,7 +51,8 @@ enum class OperationKind : uint8_t {
   RESYNC,     ///< Initialize off, transfer a full frame, then display it.
   SHUTDOWN,   ///< Display off and disable the configured internal charge pump.
   HORIZONTAL_SCROLL, ///< Deactivate, rewrite if needed, configure and activate horizontal scroll.
-  VERTICAL_SCROLL    ///< Deactivate, rewrite if needed, configure and activate vertical scroll.
+  VERTICAL_SCROLL,   ///< Deactivate, rewrite if needed, configure and activate vertical scroll.
+  CONTENT_SCROLL     ///< Move a part of the GDDRAM by one column, then wait two frames.
 };
 
 /** @brief Observable phase within a cooperative panel operation. */
@@ -68,7 +69,9 @@ enum class OperationPhase : uint8_t {
   SCROLL_DEACTIVATE, ///< Deactivating hardware scroll before reconfiguration.
   SCROLL_CONFIGURE,  ///< Sending one complete hardware-scroll setup command.
   SCROLL_ACTIVATE,   ///< Activating the configured hardware scroll.
-  COMPLETE           ///< Terminal snapshot phase.
+  COMPLETE,          ///< Terminal snapshot phase.
+  CONTENT_SCROLL,    ///< Sending the command that moves the content by one column.
+  CONTENT_SCROLL_DELAY ///< Waiting without I2C until the GDDRAM may be used again.
 };
 
 /** @brief Lifecycle state of a cooperative operation. */
@@ -133,6 +136,23 @@ struct OperationProgress {
  *       polling, tick(), and cancelOperation() do not consume this result.
  */
 using OperationResult = OperationProgress;
+
+/**
+ * @brief Settings of a continuous hardware scroll, see SSD1315::startScroll().
+ *
+ * The rows of a horizontal scroll are the pages startPage..endPage. The rows of
+ * a vertical scroll are those of SSD1315::setVerticalScrollArea().
+ */
+struct ScrollSetup {
+  bool horizontal = true;    ///< One column per step. false: only vertical scrolling.
+  bool left = false;         ///< Direction of the horizontal scroll.
+  uint8_t startPage = 0;     ///< First page, range [0..(height/8)-1].
+  uint8_t endPage = 0;       ///< Last page, range [startPage..(height/8)-1].
+  ScrollSpeed speed = ScrollSpeed::FRAMES_5; ///< Frames between two steps.
+  uint8_t verticalOffset = 0; ///< Rows per step, less than the rows of the scroll area. 0: only horizontal.
+  uint8_t startColumn = 0;   ///< First column that scrolls.
+  uint8_t endColumn = 127;   ///< Last column that scrolls, range [startColumn..width-1].
+};
 
 /** @brief Convert an operation kind to a library-owned static string. @param kind Value. @return Static string. */
 const char* toString(OperationKind kind);
@@ -227,8 +247,10 @@ const char* toString(PanelPowerState state);
  * | nextPage() | Later: the columns of the RAM window, if no flush of it has run | Flush the old picture |
  * | startSleep(), startWake() | Later: display off, display on | The other one |
  * | startShutdown() | Later: display off and charge pump off | begin() |
- * | startHorizontalScrollOperation(), startVerticalScrollOperation() | Later: scroll stop, the whole framebuffer if the chip needs it, scroll setup and start | stopScroll() and a full flush |
- * | startHorizontalScroll(), startVerticalScroll() | The same at once | stopScroll() and a full flush |
+ * | startScrollOperation(), startHorizontalScrollOperation(), startVerticalScrollOperation() | Later: scroll stop, the whole framebuffer if the chip needs it, scroll setup and start | stopScroll() and a full flush |
+ * | startScroll(), startHorizontalScroll(), startVerticalScroll() | The same at once | stopScroll() and a full flush |
+ * | startContentScrollOperation() | Later: some pages move by one column in the GDDRAM | Flush the old picture |
+ * | scrollContent() | The same at once | Flush the old picture |
  * | stopScroll() | Scroll stop. The chip may have changed its GDDRAM | Start the scroll again |
  * | setVerticalScrollArea() | Rows that do not scroll and rows that scroll | setVerticalScrollArea() with the old rows |
  * | setSleep() | Display off or on | The other one |
@@ -442,6 +464,48 @@ class SSD1315 {
   Status startVerticalScrollOperation(
       const OperationOptions& options, bool left, uint8_t startPage,
       uint8_t endPage, ScrollSpeed speed, uint8_t verticalOffset);
+
+  /**
+   * @brief Start a continuous scroll with every setting of the chip.
+   * @param options Nonzero request identity and optional absolute deadline.
+   * @param setup Direction, pages, speed, vertical offset and columns.
+   * @return Ok on zero-I2C admission or a validation/state error. UNSUPPORTED if
+   *         the panel has fewer columns than the setup.
+   * @note The two calls above are short forms that use all 128 columns. This one
+   *       also scrolls only vertically or only a part of the columns, and a
+   *       panel with fewer than 128 columns. Callbacks, rewrite and states are
+   *       the same.
+   * @note The data sheet does not say whether the segment remap (flipX) also turns
+   *       the direction and the column range. Look at the panel.
+   */
+  Status startScrollOperation(const OperationOptions& options,
+                              const ScrollSetup& setup);
+
+  /**
+   * @brief Start to move the content of some pages by one column.
+   * @param options Nonzero request identity and optional absolute deadline.
+   * @param left true for left, false for right.
+   * @param startPage First page, range [0..(height/8)-1].
+   * @param endPage Last page, range [startPage..(height/8)-1].
+   * @param startColumn First column of the window.
+   * @param endColumn Last column of the window, range [startColumn+1..width-1].
+   * @return Ok on zero-I2C admission or a validation/state error.
+   * @note The panel moves its GDDRAM once, the driver moves the framebuffer with
+   *       it. The column where new content comes in is empty in the framebuffer
+   *       and dirty. Draw it and flush, then only this column is sent.
+   *       With flipX or older changes whole pages are sent.
+   * @note One callback, then a wait of two frames without I2C, about 24 ms with the
+   *       default timing. A deadline does not end this wait. After a cancel, or
+   *       detach() and begin() with this object, the next flush or content scroll
+   *       waits for the rest of it.
+   * @note Needs the full framebuffer (UNSUPPORTED in page-buffer mode), a modeled
+   *       panel that is ON (PANEL_NOT_READY), no active scroll (STATE_ERROR) and
+   *       Config::maxWriteBytes >= 8.
+   */
+  Status startContentScrollOperation(const OperationOptions& options, bool left,
+                                     uint8_t startPage, uint8_t endPage,
+                                     uint8_t startColumn = 0,
+                                     uint8_t endColumn = 127);
 
   /**
    * @brief Advance the single active cooperative operation.
@@ -1568,6 +1632,29 @@ class SSD1315 {
                              ScrollSpeed speed, uint8_t verticalOffset);
 
   /**
+   * @brief Start a continuous scroll with every setting of the chip and wait for it.
+   * @param setup Direction, pages, speed, vertical offset and columns.
+   * @return Status Ok on success.
+   * @note Blocking form of startScrollOperation() with the limits of
+   *       startVerticalScroll().
+   */
+  Status startScroll(const ScrollSetup& setup);
+
+  /**
+   * @brief Move the content of some pages by one column and wait for two frames.
+   * @param left true for left, false for right.
+   * @param startPage First page, range [0..(height/8)-1].
+   * @param endPage Last page, range [startPage..(height/8)-1].
+   * @param startColumn First column of the window.
+   * @param endColumn Last column of the window, range [startColumn+1..width-1].
+   * @return Status Ok on success, INVALID_CONFIG without Config::nowMs.
+   * @note Blocking form of startContentScrollOperation(). One callback, then about
+   *       24 ms without I2C with the default timing. It needs an advancing clock.
+   */
+  Status scrollContent(bool left, uint8_t startPage, uint8_t endPage,
+                       uint8_t startColumn = 0, uint8_t endColumn = 127);
+
+  /**
    * @brief Stop scrolling.
    *
    * @return Status Ok on success.
@@ -1777,11 +1864,11 @@ class SSD1315 {
   void _resetRuntimeState();
   Status _validateConfig(const Config& config, size_t& requiredBufferSize) const;
   Status _startOperation(OperationKind kind, const OperationOptions& options);
-  Status _validateHorizontalScroll(uint8_t startPage, uint8_t endPage,
-                                   ScrollSpeed speed) const;
-  Status _validateVerticalScroll(uint8_t startPage, uint8_t endPage,
-                                 ScrollSpeed speed,
-                                 uint8_t verticalOffset) const;
+  Status _validateScroll(OperationKind kind, const ScrollSetup& setup) const;
+  Status _startScrollOperation(OperationKind kind, const OperationOptions& options,
+                               const ScrollSetup& setup);
+  void _moveContent();
+  bool _gddramRests(uint32_t nowMs);
   Status _sendInitStep(uint8_t step);
   Status _pollInitializePhase();
   Status _pollFlushPhase(uint32_t nowMs, uint8_t maxTransactions,
@@ -1801,7 +1888,7 @@ class SSD1315 {
                         bool publishHealth = true);
   Status _terminateOperation(const Status& status, OperationState state);
   Status _runBlockingOperation(OperationKind kind);
-  Status _runBlockingAdmittedOperation();
+  Status _runBlockingAdmittedOperation(const Status& started);
   OperationOptions _nextCompatibilityOptions();
   void _syncOperationFromFlush();
   bool _operationActive() const {
@@ -1862,14 +1949,15 @@ class SSD1315 {
   uint32_t _operationLimitMs = 0;    ///< From the first poll to the deadline.
   uint32_t _operationDelayStartMs = 0;
   bool _operationDelayStarted = false;
-  bool _operationScrollLeft = false;
-  uint8_t _operationScrollStartPage = 0;
-  uint8_t _operationScrollEndPage = 0;
-  ScrollSpeed _operationScrollSpeed = ScrollSpeed::FRAMES_5;
-  uint8_t _operationScrollVerticalOffset = 0;
+  ScrollSetup _operationScroll{};
   uint32_t _compatRequestId = 0x80000000u;
   PanelPowerState _panelPowerState = PanelPowerState::UNKNOWN;
   uint32_t _transportTimeoutMs = 25;
+
+  // Wait after a content scroll. detach() and begin() keep it, the panel does not know them.
+  uint32_t _gddramRestMs = 0;  ///< 0: no wait.
+  uint32_t _gddramRestStartMs = 0;
+  bool _gddramRestStarted = false;
 
   // Power-on timing
   PowerState _powerState = PowerState::OFF;
@@ -1877,6 +1965,9 @@ class SSD1315 {
   bool _powerOnDelayStarted = false;
 
   // Scroll-row count cached for validating vertical scroll setup.
+  uint8_t _verticalScrollTop = 0;
+  bool _zoom = false;
+  uint8_t _fade = 0;
   uint8_t _verticalScrollRows = 64;
 
   // Page cycling

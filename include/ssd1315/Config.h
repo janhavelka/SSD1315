@@ -200,7 +200,9 @@ struct Config {
   /// @note GDDRAM writes address columns 0..width-1; no horizontal column
   ///       offset is configurable. For a narrow panel that is wired from another
   ///       column use 128 and draw at the columns of the panel. Accepted
-  ///       geometry does not validate a module's SEG wiring. Hardware scroll requires width == 128.
+  ///       geometry does not validate a module's SEG wiring.
+  /// @note A hardware scroll of a narrower panel needs SSD1315::startScroll() or
+  ///       startScrollOperation() with the columns of the panel.
   uint8_t width = 128;
 
   /// @brief Display height in pixels. Must be multiple of 8.

@@ -55,7 +55,6 @@ foreach ($mode in 'smoke','functional','retention','benchmark','arduino-extended
 .\scripts\pio.cmd test -e native
 .\scripts\pio.cmd run -e esp32s3dev
 .\scripts\pio.cmd run -e esp32s2dev
-.\scripts\pio.cmd run -e compat_pioarduino_54_s3
 doxygen Doxyfile
 .\scripts\pio.cmd pkg pack
 python -B tools/check_package_contents.py
@@ -67,7 +66,7 @@ git status --short --branch
 Physical HIL is a separate qualification activity. Do not convert host, CI, or
 serial-only results into visual, electrical, reset, fault, or field-readiness
 claims. Record evidence in the [hardware ledger](SSD1315_HARDWARE_VALIDATION.md).
-The native IDF matrix runs in CI for S2/S3 on v5.3.5 and v5.5.5; local Arduino
+The native IDF matrix runs in CI for S2/S3 on v5.5.5 and v6.1; local Arduino
 builds do not substitute for it. Local native builds use the
 [IDF guide](IDF_PORT.md).
 

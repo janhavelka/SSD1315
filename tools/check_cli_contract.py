@@ -285,9 +285,7 @@ def main() -> int:
 
     for token in (
         "releases/download/55.03.311/platform-espressif32.zip",
-        "releases/download/54.03.20/platform-espressif32.zip",
         "board = esp32-s3-devkitc1-n16r8",
-        "[env:compat_pioarduino_54_s3]",
     ):
         if token not in platformio:
             fail(f"PlatformIO configuration missing migration contract: {token}")

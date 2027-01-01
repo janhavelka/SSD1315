@@ -131,12 +131,14 @@ constexpr ConstantRow CONSTANTS[] = {
     CONSTANT(ScrollSpeed::FRAMES_25, 0x06, "old name of 06h"),
     CONSTANT(cmd::SCROLL_VERT_RIGHT, 0x29, "AP p.10"),
     CONSTANT(cmd::SCROLL_VERT_LEFT, 0x2A, "AP p.10"),
+    CONSTANT(cmd::SCROLL_NO_COL, 0x00, "AP p.10, 29h A[0]"),
     CONSTANT(cmd::SCROLL_ONE_COL, 0x01, "AP p.10, 29h A[0]"),
     CONSTANT(cmd::SCROLL_DEACTIVATE, 0x2E, "AP p.11"),
     CONSTANT(cmd::SCROLL_ACTIVATE, 0x2F, "AP p.11"),
     CONSTANT(cmd::SET_VERT_SCROLL_AREA, 0xA3, "AP p.11"),
     CONSTANT(cmd::SCROLL_RIGHT_ONE_COL, 0x2C, "AP p.12"),
     CONSTANT(cmd::SCROLL_LEFT_ONE_COL, 0x2D, "AP p.12"),
+    CONSTANT(cmd::CONTENT_SCROLL_DUMMY, 0x01, "AP p.12, 2Ch C[7:0]"),
     CONSTANT(cmd::SET_FADE_BLINK, 0x23, "AP p.13"),
     CONSTANT(FadeMode::OFF, 0x00, "AP p.13, 23h A[5:4]"),
     CONSTANT(FadeMode::FADE_OUT, 0x20, "AP p.13, 23h A[5:4]"),
@@ -682,6 +684,248 @@ void test_waits_in_clock_steps() {
   TEST_ASSERT_EQUAL(SSD1315::PanelPowerState::ON, display.panelPowerState());
 }
 
+// ---------------------------------------------------------------- scrolling
+void test_scroll_with_every_setting() {
+  PanelBus bus;
+  SSD1315::SSD1315 display;
+  TEST_ASSERT_TRUE(display.begin(panelConfig(bus)).ok());
+  (void)sent(bus);
+  SSD1315::ScrollSetup s;
+  s.startPage = 2;
+  s.endPage = 5;
+  s.speed = SSD1315::ScrollSpeed::FRAMES_2;
+  s.startColumn = 8;
+  s.endColumn = 120;
+  TEST_ASSERT_TRUE(display.startScroll(s).ok());
+  ASSERT_SENT(bus, "2E 26 00 02 07 05 08 78 2F");
+  const auto again = [&](const char* setup) {  // a rewrite of the whole frame comes before the setup
+    TEST_ASSERT_TRUE(display.startScroll(s).ok());
+    const std::string all = sent(bus);
+    TEST_ASSERT_EQUAL_STRING(setup, all.substr(all.rfind("40*64") + 6).c_str());
+  };
+  s.left = true;
+  again("27 00 02 07 05 08 78 2F");
+  s.verticalOffset = 3;
+  again("2A 01 02 07 05 03 08 78 2F");
+  s.left = false;
+  again("29 01 02 07 05 03 08 78 2F");
+  s.horizontal = false;  // only vertical
+  again("29 00 02 07 05 03 08 78 2F");
+  TEST_ASSERT_TRUE(display.getSettings().scrollActive);
+  TEST_ASSERT_EQUAL_STRING("", bus.panel.forbidden.c_str());
+  // The cooperative form
+  TEST_ASSERT_TRUE(display.startScrollOperation(operationOptions(7), s).ok());
+  TEST_ASSERT_EQUAL(SSD1315::OperationKind::VERTICAL_SCROLL, display.getOperationProgress().kind);
+  while (display.pollOperation(bus.nowMs, 1, 64).inProgress()) bus.nowMs++;
+  SSD1315::OperationResult result;
+  takeSuccessfulOperation(display, result);
+  (void)sent(bus);
+
+  // Limits
+  const auto refused = [&](void (*change)(SSD1315::ScrollSetup&)) {
+    SSD1315::ScrollSetup bad;
+    change(bad);
+    ASSERT_CODE(INVALID_CONFIG, display.startScroll(bad));
+    ASSERT_CODE(INVALID_CONFIG, display.startScrollOperation(operationOptions(8), bad));
+  };
+  refused([](SSD1315::ScrollSetup& b) { b.horizontal = false; });
+  refused([](SSD1315::ScrollSetup& b) { b.startPage = 1; });
+  refused([](SSD1315::ScrollSetup& b) { b.endPage = 8; });
+  refused([](SSD1315::ScrollSetup& b) { b.startColumn = 10, b.endColumn = 9; });
+  refused([](SSD1315::ScrollSetup& b) { b.endColumn = 128; });
+  refused([](SSD1315::ScrollSetup& b) { b.verticalOffset = 64; });
+  refused([](SSD1315::ScrollSetup& b) { b.speed = static_cast<SSD1315::ScrollSpeed>(8); });
+  ASSERT_SENT(bus, "");
+  TEST_ASSERT_TRUE(display.getSettings().scrollActive);
+  SSD1315::Config config = panelConfig(bus);
+  config.maxWriteBytes = 8;  // enough for the horizontal setup only
+  TEST_ASSERT_TRUE(display.begin(config).ok());
+  TEST_ASSERT_TRUE(display.startScroll(SSD1315::ScrollSetup{}).ok());
+  ASSERT_CODE(BUFFER_OVERFLOW, display.startScrollOperation(operationOptions(9), s));
+}
+
+void test_scroll_on_a_panel_with_fewer_columns() {
+  PanelBus bus;
+  SSD1315::Config config = panelConfig(bus);
+  config.width = 72;
+  SSD1315::SSD1315 display;
+  TEST_ASSERT_TRUE(display.begin(config).ok());
+  (void)sent(bus);
+  SSD1315::ScrollSetup s;
+  ASSERT_CODE(UNSUPPORTED, display.startScroll(s));
+  s.endColumn = 72;
+  ASSERT_CODE(UNSUPPORTED, display.startScroll(s));
+  s.startColumn = s.endColumn = 71;
+  TEST_ASSERT_TRUE(display.startScroll(s).ok());
+  ASSERT_SENT(bus, "2E 26 00 00 06 00 47 47 2F");
+}
+
+void test_content_scroll_moves_panel_and_framebuffer() {
+  for (bool flipX : {false, true}) {
+    PanelBus bus;
+    SSD1315::Config config = panelConfig(bus);
+    config.flipX = flipX;
+    SSD1315::SSD1315 display;
+    TEST_ASSERT_TRUE(display.begin(config).ok());
+    display.drawText(8, 16, "Solomon Systech");
+    display.drawText(8, 40, "Have a nice day");
+    display.drawVLine(120, 30, 9);
+    flushAll(display, bus);
+    uint8_t before[1024];
+    std::memcpy(before, display.getBuffer(), sizeof(before));
+    (void)sent(bus);
+    const uint32_t start = bus.nowMs;
+    TEST_ASSERT_TRUE(display.scrollContent(true, 2, 5, 8, 120).ok());  // AP table 1-7
+    ASSERT_SENT(bus, "2D 00 02 01 05 08 78");
+    TEST_ASSERT_TRUE(bus.nowMs - start >= 23 && bus.nowMs - start <= 26);
+    for (int page = 0; page < 8; ++page) {
+      for (int x = 0; x < 128; ++x) {
+        const bool moves = page >= 2 && page <= 5 && x >= 8 && x <= 120;
+        TEST_ASSERT_EQUAL_HEX8(!moves ? before[page * 128 + x] : x == 120 ? 0 : before[page * 128 + x + 1], display.getBuffer()[page * 128 + x]);
+      }
+    }
+    TEST_ASSERT_EQUAL_HEX8(0x3C, display.getSettings().dirtyPages);
+    display.drawVLine(120, 16, 32);
+    flushAll(display, bus);
+    if (!flipX) {
+      ASSERT_SENT(bus, "21 78 78 22 02 02 40*1 21 78 78 22 03 03 40*1 21 78 78 22 04 04 40*1 21 78 78 22 05 05 40*1");
+    } else {  // the whole pages
+      TEST_ASSERT_EQUAL_STRING("21 00 7F 22 02 02 40*64 40*64", sent(bus).substr(0, 29).c_str());
+    }
+    // Older changes move too, and back again the last column of the window is lost
+    (void)sent(bus);
+    display.drawHLine(3, 20, 60);
+    TEST_ASSERT_TRUE(display.scrollContent(false, 2, 2).ok());
+    ASSERT_SENT(bus, "2C 00 02 01 02 00 7F");
+    TEST_ASSERT_FALSE(display.getPixel(3, 20));
+    TEST_ASSERT_TRUE(display.getPixel(4, 20) && display.getPixel(63, 20) && !display.getPixel(0, 16));
+    flushAll(display, bus);
+    TEST_ASSERT_TRUE(display.getSettings().gddramSynchronized);
+    TEST_ASSERT_EQUAL_UINT32(2, bus.panel.contentScrolls);
+  }
+}
+
+void test_content_scroll_waits_for_two_frames() {
+  // divide, oscillator, phase 1, phase 2, height, shortest wait with 620 kHz (310 kHz below the code 8) and one clock step
+  constexpr struct { uint8_t divide, oscillator, phase1, phase2, height; uint32_t needed; } ROWS[] = {
+      {1, 8, 2, 2, 64, 24}, {1, 15, 2, 2, 64, 24}, {1, 7, 2, 2, 64, 46}, {1, 8, 15, 15, 64, 34}, {16, 8, 2, 2, 64, 355}, {1, 8, 1, 2, 16, 7}, {16, 0, 15, 15, 64, 1052}};
+  for (const auto& x : ROWS) {
+    PanelBus bus;
+    SSD1315::Config config = panelConfig(bus);
+    config.clockDivide = x.divide;
+    config.oscFrequency = x.oscillator;
+    config.prechargePhase1 = x.phase1;
+    config.prechargePhase2 = x.phase2;
+    config.height = x.height;
+    config.pageBufferPages = x.height / 8;
+    SSD1315::SSD1315 display;
+    TEST_ASSERT_TRUE(display.begin(config).ok());
+    bus.commands.clear();
+    TEST_ASSERT_TRUE(display.startContentScrollOperation(operationOptions(1), true, 0, 1).ok());
+    TEST_ASSERT_TRUE(display.pollOperation(5000, 0).inProgress());
+    ASSERT_SENT(bus, "");
+    TEST_ASSERT_TRUE(display.pollOperation(5000, 8).inProgress());
+    ASSERT_SENT(bus, "2D 00 00 01 01 00 7F");
+    TEST_ASSERT_EQUAL(SSD1315::OperationPhase::CONTENT_SCROLL_DELAY, display.getOperationProgress().phase);
+    TEST_ASSERT_EQUAL(SSD1315::EffectState::PARTIAL, display.getOperationProgress().effect);
+    TEST_ASSERT_TRUE(display.pollOperation(6000, 8).inProgress());  // the first time after the transfer
+    TEST_ASSERT_TRUE(display.pollOperation(6000 + x.needed - 1, 8).inProgress());
+    TEST_ASSERT_TRUE(display.pollOperation(6000 + x.needed, 8).ok());
+    SSD1315::OperationResult result;
+    takeSuccessfulOperation(display, result);
+    TEST_ASSERT_EQUAL(SSD1315::EffectState::CONFIRMED, result.effect);
+    TEST_ASSERT_EQUAL_UINT16(1, result.transactionCount);
+    ASSERT_SENT(bus, "");
+  }
+}
+
+void test_wait_after_a_content_scroll_survives_cancel_and_begin() {
+  for (int kind = 0; kind < 5; ++kind) {
+    PanelBus bus;
+    SSD1315::SSD1315 display;
+    TEST_ASSERT_TRUE(display.begin(panelConfig(bus)).ok());
+    display.drawText(0, 0, "abc");
+    flushAll(display, bus);
+    TEST_ASSERT_TRUE(display.startContentScrollOperation(operationOptions(1), true, 0, 7).ok());
+    TEST_ASSERT_TRUE(display.pollOperation(bus.nowMs, 1).inProgress());
+    TEST_ASSERT_TRUE(display.pollOperation(bus.nowMs, 1).inProgress());
+    TEST_ASSERT_TRUE(display.cancelOperation().ok());
+    SSD1315::OperationResult result;
+    TEST_ASSERT_TRUE(display.takeOperationResult(result).ok());
+    TEST_ASSERT_EQUAL(SSD1315::OperationState::CANCELLED, result.state);
+    TEST_ASSERT_FALSE(display.controlStateDirty());  // the panel has moved, and so has the framebuffer
+    TEST_ASSERT_TRUE(display.setContrast(1).ok());    // needs no wait
+    bool ok = false;
+    switch (kind) {
+      case 0: ok = display.requestFlush().ok() && display.waitFlush(bus.nowMs).ok(); break;
+      case 1: ok = display.recover().ok(); break;
+      case 2: ok = display.begin(panelConfig(bus)).ok(); break;
+      case 3:
+        display.detach();
+        ok = display.begin(panelConfig(bus)).ok();
+        break;
+      default: ok = display.scrollContent(true, 0, 7).ok() && display.requestFlush().ok() && display.waitFlush(bus.nowMs).ok();
+    }
+    TEST_ASSERT_TRUE(ok);
+    assertPicture(display, bus);  // and nothing that is forbidden
+  }
+}
+
+void test_content_scroll_refusals_and_failures() {
+  PanelBus bus;
+  SSD1315::SSD1315 display;
+  ASSERT_CODE(NOT_INITIALIZED, display.scrollContent(true, 0, 0));
+  SSD1315::Config config = panelConfig(bus);
+  config.clearOnBegin = false;
+  TEST_ASSERT_TRUE(display.begin(config).ok());
+  ASSERT_CODE(PANEL_NOT_READY, display.scrollContent(true, 0, 0));  // no frames while the panel is off
+  flushAll(display, bus);
+  TEST_ASSERT_TRUE(display.setSleep(false).ok());
+  display.tick(bus.nowMs);
+  display.fillCheckerboard(3);
+  flushAll(display, bus);
+  uint8_t before[1024];
+  std::memcpy(before, display.getBuffer(), sizeof(before));
+  (void)sent(bus);
+  ASSERT_CODE(INVALID_CONFIG, display.scrollContent(true, 1, 0));
+  ASSERT_CODE(INVALID_CONFIG, display.scrollContent(true, 0, 8));
+  ASSERT_CODE(INVALID_CONFIG, display.scrollContent(true, 0, 0, 5, 5));  // must be larger, AP p.12 note 2
+  ASSERT_CODE(INVALID_CONFIG, display.scrollContent(true, 0, 0, 0, 128));
+  ASSERT_SENT(bus, "");
+  TEST_ASSERT_FALSE(display.isDirty());
+  TEST_ASSERT_EQUAL_HEX8_ARRAY(before, display.getBuffer(), sizeof(before));
+  TEST_ASSERT_TRUE(display.startHorizontalScroll(true, 0, 7).ok());
+  ASSERT_CODE(STATE_ERROR, display.scrollContent(true, 0, 0));
+  TEST_ASSERT_TRUE(display.stopScroll().ok());
+  flushAll(display, bus);
+  // The transfer fails before or after the panel has taken it: nothing moves here, and a resync brings both together
+  for (bool after : {false, true}) {
+    bus.failAt = bus.calls + 1;
+    bus.failsAfterEffect = after;
+    const SSD1315::Status failed = display.scrollContent(true, 0, 7);
+    TEST_ASSERT_EQUAL(after ? SSD1315::Err::I2C_TIMEOUT : SSD1315::Err::I2C_NACK_ADDR, failed.code);
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(before, display.getBuffer(), sizeof(before));
+    TEST_ASSERT_TRUE(display.controlStateDirty());
+    TEST_ASSERT_EQUAL(!after, display.getSettings().gddramSynchronized);
+    ASSERT_CODE(CONTROL_STATE_UNKNOWN, display.scrollContent(true, 0, 7));
+    TEST_ASSERT_TRUE(display.recover().ok());
+    assertPicture(display, bus);
+  }
+  config = panelConfig(bus);
+  config.maxWriteBytes = 7;
+  TEST_ASSERT_TRUE(display.begin(config).ok());
+  ASSERT_CODE(BUFFER_OVERFLOW, display.scrollContent(true, 0, 0));
+  config = panelConfig(bus);
+  config.pageBufferPages = 4;
+  TEST_ASSERT_TRUE(display.begin(config).ok());
+  ASSERT_CODE(UNSUPPORTED, display.scrollContent(true, 0, 0));
+  config = panelConfig(bus);
+  config.nowMs = nullptr;
+  TEST_ASSERT_TRUE(display.begin(config).ok());
+  ASSERT_CODE(INVALID_CONFIG, display.scrollContent(true, 0, 0));
+  TEST_ASSERT_EQUAL_STRING("", bus.panel.forbidden.c_str());
+}
+
 // ---------------------------------------------------------------- two panels, and everything at random
 void test_two_panels_do_not_touch_each_other() {
   PanelBus one, two;
@@ -729,13 +973,13 @@ void test_random_calls_and_faults_keep_the_model_true() {
     config.displayOnDelayMs = 20;
     SSD1315::SSD1315 d;
     TEST_ASSERT_TRUE(d.begin(config).ok());
-    uint32_t synchronized = 0, request = 0;
+    uint32_t synchronized = 0, moved = 0, request = 0;
     for (int call = 0; call < 20000; ++call) {
       bus.transferMs = random(3);
       bus.failAt = random(12) == 0 ? bus.calls + 1 + random(40) : 0;
       bus.failsAfterEffect = random(2);
       const uint8_t page = static_cast<uint8_t>(random(8)), end = static_cast<uint8_t>(page + random(8u - page));
-      const uint8_t column = static_cast<uint8_t>(random(width));
+      const uint8_t column = static_cast<uint8_t>(random(width)), last = static_cast<uint8_t>(column + random(width - column));
       SSD1315::OperationOptions options = operationOptions(++request);
       options.useDeadline = random(8) == 0;
       options.deadlineMs = bus.nowMs + random(60);
@@ -748,9 +992,15 @@ void test_random_calls_and_faults_keep_the_model_true() {
         case 8: (void)d.waitFlush(bus.nowMs, random(3) * 20); break;
         case 9: (void)d.startFlush(options); break;
         case 10: (void)d.startResync(options); break;
-        case 11: (void)d.startVerticalScroll(random(2), page, end, SSD1315::ScrollSpeed::FRAMES_2, 1); break;
-        case 12: (void)d.startVerticalScrollOperation(options, random(2), page, end, SSD1315::ScrollSpeed::FRAMES_2, 1); break;
-        case 13: (void)(random(2) ? d.startHorizontalScroll(random(2), page, end, SSD1315::ScrollSpeed::FRAMES_2) : d.startHorizontalScrollOperation(options, random(2), page, end, SSD1315::ScrollSpeed::FRAMES_2)); break;
+        case 11: (void)d.startContentScrollOperation(options, random(2), page, end, column, last); break;
+        case 12: (void)d.scrollContent(random(2), page, end, column, last); break;
+        case 13: {
+          SSD1315::ScrollSetup s;
+          s.horizontal = random(2), s.left = random(2), s.startPage = page, s.endPage = end, s.startColumn = column, s.endColumn = last;
+          s.verticalOffset = static_cast<uint8_t>(random(3));
+          (void)(random(2) ? d.startScroll(s) : d.startScrollOperation(options, s));
+          break;
+        }
         case 14: (void)d.stopScroll(); break;
         case 15: (void)d.setSleep(random(2)); break;
         case 16: (void)d.startSleep(options); break;
@@ -778,12 +1028,15 @@ void test_random_calls_and_faults_keep_the_model_true() {
       if (!s.controlStateDirty && s.initialized) {
         const FakePanel& p = bus.panel;
         TEST_ASSERT_TRUE(p.inverse == s.invert && p.contrast == s.contrast && p.remap == s.flipX && p.scanDown == s.flipY && p.scrolls == s.scrollActive);
+        // an initialization on its way has already reset some of these
+        if (d.getOperationProgress().state != SSD1315::OperationState::ACTIVE) TEST_ASSERT_TRUE(p.zoom == s.zoom && p.fade == s.fade && p.top == s.verticalScrollTop && p.rows == s.verticalScrollRows && p.allOn == s.allPixelsOn);
         if (s.panelPowerState != SSD1315::PanelPowerState::UNKNOWN && !s.flushing) TEST_ASSERT_TRUE(p.isOn == (s.panelPowerState != SSD1315::PanelPowerState::OFF));
       }
       if (s.gddramSynchronized && !s.scrollActive) {
         assertPicture(d, bus);
         ++synchronized;
       }
+      moved = bus.panel.contentScrolls;
       if (random(10) == 0) {  // a way back from everything
         bus.failAt = 0;
         while (d.cancelOperation().ok()) {}
@@ -793,7 +1046,7 @@ void test_random_calls_and_faults_keep_the_model_true() {
         assertPicture(d, bus);
       }
     }
-    TEST_ASSERT_TRUE(synchronized > 2000);
+    TEST_ASSERT_TRUE(synchronized > 2000 && moved > 100);
   }
 }
 
@@ -814,6 +1067,12 @@ void runPanelTests() {
   RUN_TEST(test_expired_limits_stay_expired_for_49_days);
   RUN_TEST(test_deadline_at_the_first_poll);
   RUN_TEST(test_waits_in_clock_steps);
+  RUN_TEST(test_scroll_with_every_setting);
+  RUN_TEST(test_scroll_on_a_panel_with_fewer_columns);
+  RUN_TEST(test_content_scroll_moves_panel_and_framebuffer);
+  RUN_TEST(test_content_scroll_waits_for_two_frames);
+  RUN_TEST(test_wait_after_a_content_scroll_survives_cancel_and_begin);
+  RUN_TEST(test_content_scroll_refusals_and_failures);
   RUN_TEST(test_two_panels_do_not_touch_each_other);
   RUN_TEST(test_random_calls_and_faults_keep_the_model_true);
 }

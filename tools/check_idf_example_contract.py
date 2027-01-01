@@ -175,8 +175,8 @@ def main() -> int:
     for token in ("esp32s2", "esp32s3"):
         if token not in manifest:
             fail(f"idf_component.yml missing '{token}'")
-    if re.search(r"(?m)^\s*idf:\s*['\"]?>=5\.3\.0,<6\.0\.0['\"]?\s*$", manifest) is None:
-        fail("idf_component.yml must declare tested IDF range >=5.3.0,<6.0.0")
+    if re.search(r"(?m)^\s*idf:\s*['\"]?>=5\.5\.5['\"]?\s*$", manifest) is None:
+        fail("idf_component.yml must declare the oldest tested IDF >=5.5.5")
 
     print("IDF example contract PASSED")
     return 0

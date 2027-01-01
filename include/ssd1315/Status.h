@@ -504,6 +504,11 @@ struct SettingsSnapshot {
   uint32_t totalSuccess = 0; ///< Lifetime tracked successes. One cooperative
                              ///< operation contributes one, not one per callback.
   Status lastError = Status::Ok(); ///< Most recent driver error status.
+
+  bool zoom = false; ///< Cached command model; check controlStateDirty.
+  uint8_t fade = 0x00; ///< Cached fade/blink command argument, FadeMode | interval.
+  uint8_t verticalScrollTop = 0; ///< Cached fixed rows above the vertical scroll area.
+  uint8_t verticalScrollRows = 64; ///< Cached rows of the vertical scroll area.
 };
 
 }  // namespace SSD1315

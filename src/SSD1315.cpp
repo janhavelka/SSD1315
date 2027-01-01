@@ -264,6 +264,14 @@ bool waitIsOver(uint32_t nowMs, uint32_t startMs, uint32_t waitMs, uint32_t step
   return elapsedMs(nowMs, startMs) >= (needed < longest ? needed : longest);
 }
 
+/// Two frames of the slowest panel: FFRM = FOSC / (D * K * MUX) and K = phase 1 + phase 2 + 99, a phase code is 2 clocks.
+/// FOSC is at least 620 kHz with the code 8. Nothing is said about smaller codes, so half of it is taken.
+uint32_t twoFramesMs(const Config& config) {
+  const uint32_t clocksPerRow = 2u * (config.prechargePhase1 + config.prechargePhase2) + 99u;
+  const uint32_t oscillatorKhz = config.oscFrequency >= 8 ? 620u : 310u;
+  return 2u * config.clockDivide * clocksPerRow * config.height / oscillatorKhz + 1u;
+}
+
 uint32_t waitFlushStallGuardIterations(uint32_t timeoutMs, uint32_t i2cTimeoutMs) {
   static constexpr uint32_t MAX_STALLED_ITERATIONS = 8192;
   uint32_t budget = saturatedAdd(timeoutMs, i2cTimeoutMs);
@@ -319,6 +327,7 @@ const char* toString(OperationKind kind) {
     case OperationKind::SHUTDOWN: return "shutdown";
     case OperationKind::HORIZONTAL_SCROLL: return "horizontal-scroll";
     case OperationKind::VERTICAL_SCROLL: return "vertical-scroll";
+    case OperationKind::CONTENT_SCROLL: return "content-scroll";
   }
   return "invalid";
 }
@@ -338,6 +347,8 @@ const char* toString(OperationPhase phase) {
     case OperationPhase::SCROLL_CONFIGURE: return "scroll-configure";
     case OperationPhase::SCROLL_ACTIVATE: return "scroll-activate";
     case OperationPhase::COMPLETE: return "complete";
+    case OperationPhase::CONTENT_SCROLL: return "content-scroll";
+    case OperationPhase::CONTENT_SCROLL_DELAY: return "content-scroll-delay";
   }
   return "invalid";
 }
@@ -497,6 +508,10 @@ Status SSD1315::getSettings(SettingsSnapshot& out) const {
   out.totalFailures = _totalFailures;
   out.totalSuccess = _totalSuccess;
   out.lastError = _lastError;
+  out.zoom = _zoom;
+  out.fade = _fade;
+  out.verticalScrollTop = _verticalScrollTop;
+  out.verticalScrollRows = _verticalScrollRows;
   return Ok();
 }
 
@@ -615,11 +630,7 @@ void SSD1315::_resetRuntimeState() {
   _operationLimitMs = 0;
   _operationDelayStartMs = 0;
   _operationDelayStarted = false;
-  _operationScrollLeft = false;
-  _operationScrollStartPage = 0;
-  _operationScrollEndPage = 0;
-  _operationScrollSpeed = ScrollSpeed::FRAMES_5;
-  _operationScrollVerticalOffset = 0;
+  _operationScroll = ScrollSetup{};
   _compatRequestId = 0x80000000u;
   _panelPowerState = PanelPowerState::UNKNOWN;
   _transportTimeoutMs = _config.i2cTimeoutMs;
@@ -627,7 +638,10 @@ void SSD1315::_resetRuntimeState() {
   _powerState = PowerState::OFF;
   _powerOnMs = 0;
   _powerOnDelayStarted = false;
+  _verticalScrollTop = 0;
   _verticalScrollRows = MAX_HEIGHT;
+  _zoom = false;
+  _fade = 0;
 
   _userPageCount = 1;
   _activeUserPage = 0;
@@ -844,6 +858,7 @@ Status SSD1315::_startOperation(OperationKind kind,
     return Error(Err::INVALID_CONFIG,
                  "requestId must be nonzero and differ from prior request");
   }
+  const bool content = kind == OperationKind::CONTENT_SCROLL;
   const bool scroll = kind == OperationKind::HORIZONTAL_SCROLL ||
                       kind == OperationKind::VERTICAL_SCROLL;
   if (scroll && _inPageIteration) {
@@ -853,7 +868,7 @@ Status SSD1315::_startOperation(OperationKind kind,
       kind != OperationKind::SHUTDOWN && !_initialized) {
     return Error(Err::NOT_INITIALIZED, "controller not initialized");
   }
-  if ((kind == OperationKind::FLUSH || kind == OperationKind::WAKE || scroll) &&
+  if ((kind == OperationKind::FLUSH || kind == OperationKind::WAKE || scroll || content) &&
       _controlStateDirty) {
     return Error(Err::CONTROL_STATE_UNKNOWN,
                  "panel state unknown; resync required");
@@ -867,6 +882,12 @@ Status SSD1315::_startOperation(OperationKind kind,
       (isDirty() || !_gddramSynchronized)) {
     return Error(Err::STATE_ERROR,
                  "wake requires synchronized clean GDDRAM");
+  }
+  if (content && _scrollActive) {
+    return Error(Err::STATE_ERROR, "scroll active; stop scroll first");
+  }
+  if (content && _panelPowerState != PanelPowerState::ON) {
+    return Error(Err::PANEL_NOT_READY, "content scroll requires a panel that is on");
   }
   const bool rewrite = scroll && (_scrollActive || _scrollRewriteRequired);
   if (rewrite && isPageBufferMode()) {
@@ -927,6 +948,9 @@ Status SSD1315::_startOperation(OperationKind kind,
     case OperationKind::VERTICAL_SCROLL:
       _operation.phase = OperationPhase::SCROLL_DEACTIVATE;
       break;
+    case OperationKind::CONTENT_SCROLL:
+      _operation.phase = OperationPhase::CONTENT_SCROLL;
+      break;
     case OperationKind::WAKE:
       _operation.phase = OperationPhase::DISPLAY_ON;
       break;
@@ -963,45 +987,58 @@ Status SSD1315::startShutdown(const OperationOptions& options) {
   return _startOperation(OperationKind::SHUTDOWN, options);
 }
 
+Status SSD1315::_startScrollOperation(OperationKind kind,
+                                      const OperationOptions& options,
+                                      const ScrollSetup& setup) {
+  Status admission = _checkDirectI2cAdmission();
+  if (!admission.ok()) return admission;
+  if (!_initialized) return Error(Err::NOT_INITIALIZED, "not initialized");
+  Status st = _validateScroll(kind, setup);
+  if (st.ok()) st = _startOperation(kind, options);
+  if (st.ok()) _operationScroll = setup;
+  return st;
+}
+
 Status SSD1315::startHorizontalScrollOperation(
     const OperationOptions& options, bool left, uint8_t startPage,
     uint8_t endPage, ScrollSpeed speed) {
-  if (_operationActive() || _operationResultReady || isFlushing()) {
-    return Error(Err::BUSY,
-                 "operation active or result pending, or flush active");
-  }
-  if (!_initialized) return Error(Err::NOT_INITIALIZED, "not initialized");
-  Status st = _validateHorizontalScroll(startPage, endPage, speed);
-  if (!st.ok()) return st;
-  st = _startOperation(OperationKind::HORIZONTAL_SCROLL, options);
-  if (!st.ok()) return st;
-  _operationScrollLeft = left;
-  _operationScrollStartPage = startPage;
-  _operationScrollEndPage = endPage;
-  _operationScrollSpeed = speed;
-  _operationScrollVerticalOffset = 0;
-  return Ok();
+  ScrollSetup setup;
+  setup.left = left;
+  setup.startPage = startPage;
+  setup.endPage = endPage;
+  setup.speed = speed;
+  return _startScrollOperation(OperationKind::HORIZONTAL_SCROLL, options, setup);
 }
 
 Status SSD1315::startVerticalScrollOperation(
     const OperationOptions& options, bool left, uint8_t startPage,
     uint8_t endPage, ScrollSpeed speed, uint8_t verticalOffset) {
-  if (_operationActive() || _operationResultReady || isFlushing()) {
-    return Error(Err::BUSY,
-                 "operation active or result pending, or flush active");
-  }
-  if (!_initialized) return Error(Err::NOT_INITIALIZED, "not initialized");
-  Status st = _validateVerticalScroll(startPage, endPage, speed,
-                                    verticalOffset);
-  if (!st.ok()) return st;
-  st = _startOperation(OperationKind::VERTICAL_SCROLL, options);
-  if (!st.ok()) return st;
-  _operationScrollLeft = left;
-  _operationScrollStartPage = startPage;
-  _operationScrollEndPage = endPage;
-  _operationScrollSpeed = speed;
-  _operationScrollVerticalOffset = verticalOffset;
-  return Ok();
+  ScrollSetup setup;
+  setup.left = left;
+  setup.startPage = startPage;
+  setup.endPage = endPage;
+  setup.speed = speed;
+  setup.verticalOffset = verticalOffset;
+  return _startScrollOperation(OperationKind::VERTICAL_SCROLL, options, setup);
+}
+
+Status SSD1315::startScrollOperation(const OperationOptions& options,
+                                     const ScrollSetup& setup) {
+  return _startScrollOperation(setup.verticalOffset == 0 ? OperationKind::HORIZONTAL_SCROLL
+                                                        : OperationKind::VERTICAL_SCROLL,
+                               options, setup);
+}
+
+Status SSD1315::startContentScrollOperation(
+    const OperationOptions& options, bool left, uint8_t startPage,
+    uint8_t endPage, uint8_t startColumn, uint8_t endColumn) {
+  ScrollSetup setup;
+  setup.left = left;
+  setup.startPage = startPage;
+  setup.endPage = endPage;
+  setup.startColumn = startColumn;
+  setup.endColumn = endColumn;
+  return _startScrollOperation(OperationKind::CONTENT_SCROLL, options, setup);
 }
 
 Status SSD1315::_sendInitStep(uint8_t step) {
@@ -1085,7 +1122,10 @@ Status SSD1315::_pollInitializePhase() {
 
   _initialized = true;
   _allPixelsOn = false;
+  _verticalScrollTop = 0;
   _verticalScrollRows = _config.height;
+  _zoom = false;
+  _fade = 0;
   _clearControlStateDirty();
   _gddramSynchronized = false;
   markAllDirty();
@@ -1245,6 +1285,11 @@ Status SSD1315::pollOperation(uint32_t nowMs, uint8_t maxTransactions,
       return Ok();
     }
     return Error(Err::IN_PROGRESS, "display-on delay");
+  }
+  if (_operation.phase == OperationPhase::CONTENT_SCROLL_DELAY) {
+    if (_gddramRests(nowMs)) return Error(Err::IN_PROGRESS, "content scroll delay");
+    _finishOperation();
+    return Ok();
   }
   if (_operationOptions.useDeadline && maxTransactions > 1u) {
     maxTransactions = 1u;
@@ -1471,27 +1516,18 @@ Status SSD1315::pollOperation(uint32_t nowMs, uint8_t maxTransactions,
           return Error(Err::IN_PROGRESS, "scroll setup waiting for budget");
         }
         Status st;
+        const ScrollSetup& s = _operationScroll;
+        const uint8_t speed = static_cast<uint8_t>(s.speed);
         if (_operation.kind == OperationKind::HORIZONTAL_SCROLL) {
           const uint8_t commands[7] = {
-              _operationScrollLeft ? cmd::SCROLL_LEFT : cmd::SCROLL_RIGHT,
-              cmd::SCROLL_DUMMY,
-              _operationScrollStartPage,
-              static_cast<uint8_t>(_operationScrollSpeed),
-              _operationScrollEndPage,
-              cmd::SCROLL_COL_START,
-              cmd::SCROLL_COL_END};
+              s.left ? cmd::SCROLL_LEFT : cmd::SCROLL_RIGHT, cmd::SCROLL_DUMMY,
+              s.startPage, speed, s.endPage, s.startColumn, s.endColumn};
           st = _sendCommandList(commands, sizeof(commands));
         } else if (_operation.kind == OperationKind::VERTICAL_SCROLL) {
           const uint8_t commands[8] = {
-              _operationScrollLeft ? cmd::SCROLL_VERT_LEFT
-                                   : cmd::SCROLL_VERT_RIGHT,
-              cmd::SCROLL_ONE_COL,
-              _operationScrollStartPage,
-              static_cast<uint8_t>(_operationScrollSpeed),
-              _operationScrollEndPage,
-              _operationScrollVerticalOffset,
-              cmd::SCROLL_COL_START,
-              cmd::SCROLL_COL_END};
+              s.left ? cmd::SCROLL_VERT_LEFT : cmd::SCROLL_VERT_RIGHT,
+              s.horizontal ? cmd::SCROLL_ONE_COL : cmd::SCROLL_NO_COL,
+              s.startPage, speed, s.endPage, s.verticalOffset, s.startColumn, s.endColumn};
           st = _sendCommandList(commands, sizeof(commands));
         } else {
           return _failOperation(Error(Err::INTERNAL_ERROR,
@@ -1522,7 +1558,7 @@ Status SSD1315::pollOperation(uint32_t nowMs, uint8_t maxTransactions,
                                            : _effectForFailure(st, true);
         if (effect == EffectState::CONFIRMED || effect == EffectState::INDETERMINATE) {
           // A lost acknowledgement can leave the requested scroll running.
-          _activeScrollVerticalOffset = _operationScrollVerticalOffset;
+          _activeScrollVerticalOffset = _operationScroll.verticalOffset;
           _scrollActive = true;
         }
         if (!st.ok()) {
@@ -1532,6 +1568,40 @@ Status SSD1315::pollOperation(uint32_t nowMs, uint8_t maxTransactions,
         _finishOperation();
         return Ok();
       }
+
+      case OperationPhase::CONTENT_SCROLL: {
+        if (_gddramRests(nowMs)) {
+          return Error(Err::IN_PROGRESS, "content scroll waiting for the last one");
+        }
+        if (transactionsLeft == 0) {
+          return Error(Err::IN_PROGRESS, "content scroll waiting for budget");
+        }
+        const ScrollSetup& s = _operationScroll;
+        const uint8_t commands[7] = {
+            s.left ? cmd::SCROLL_LEFT_ONE_COL : cmd::SCROLL_RIGHT_ONE_COL,
+            cmd::SCROLL_DUMMY, s.startPage, cmd::CONTENT_SCROLL_DUMMY, s.endPage,
+            s.startColumn, s.endColumn};
+        const Status st = _sendCommandList(commands, sizeof(commands));
+        _operation.transactionCount++;
+        const EffectState effect = _effectForFailure(st, false);
+        if (st.ok() || effect == EffectState::INDETERMINATE) {
+          _gddramRestMs = twoFramesMs(_config);
+          _gddramRestStarted = false;
+        }
+        if (!st.ok()) {
+          if (effect == EffectState::INDETERMINATE) _gddramSynchronized = false;
+          _markControlStateDirty(st);
+          return _failOperation(st, effect);
+        }
+        _moveContent();
+        _operation.effect = EffectState::PARTIAL;
+        _operation.phase = OperationPhase::CONTENT_SCROLL_DELAY;
+        return Error(Err::IN_PROGRESS, "content scroll delay");
+      }
+
+      case OperationPhase::CONTENT_SCROLL_DELAY:
+        return Error(Err::INTERNAL_ERROR,
+                     "content scroll delay reached transaction loop");
 
       case OperationPhase::IDLE:
         if (_operation.kind == OperationKind::FLUSH ||
@@ -1637,11 +1707,7 @@ Status SSD1315::_runBlockingOperation(OperationKind kind) {
                  "blocking display-on requires nowMs callback");
   }
 
-  Status st = _startOperation(kind, _nextCompatibilityOptions());
-  if (!st.ok()) {
-    return st;
-  }
-  return _runBlockingAdmittedOperation();
+  return _runBlockingAdmittedOperation(_startOperation(kind, _nextCompatibilityOptions()));
 }
 
 OperationOptions SSD1315::_nextCompatibilityOptions() {
@@ -1654,7 +1720,8 @@ OperationOptions SSD1315::_nextCompatibilityOptions() {
   return options;
 }
 
-Status SSD1315::_runBlockingAdmittedOperation() {
+Status SSD1315::_runBlockingAdmittedOperation(const Status& started) {
+  if (!started.ok()) return started;
   Status st = Error(Err::IN_PROGRESS, "operation in progress");
 
   uint32_t lastNowMs = _nowMs();
@@ -2158,7 +2225,7 @@ Status SSD1315::_pollFlushInternal(uint32_t nowMs, uint8_t maxInstructions,
   const bool panelAcceptsData =
       _powerState == PowerState::READY ||
       (!_controlStateDirty && _panelPowerState == PanelPowerState::OFF);
-  if (!panelAcceptsData) {
+  if (!panelAcceptsData || _gddramRests(nowMs)) {
     return Error(Err::IN_PROGRESS, "flush waiting for panel");
   }
 
@@ -3495,70 +3562,92 @@ void SSD1315::fillHorizontalStripes(uint8_t height) {
 // Hardware scrolling
 // ============================================================================
 
-Status SSD1315::_validateHorizontalScroll(uint8_t startPage,
-                                          uint8_t endPage,
-                                          ScrollSpeed speed) const {
-  if (_config.width != MAX_WIDTH) {
-    return Error(Err::UNSUPPORTED, "hardware scroll requires 128-column panel");
+Status SSD1315::_validateScroll(OperationKind kind,
+                                const ScrollSetup& setup) const {
+  const bool vertical = kind == OperationKind::VERTICAL_SCROLL;
+  const bool content = kind == OperationKind::CONTENT_SCROLL;
+  if (content && isPageBufferMode()) {
+    return Error(Err::UNSUPPORTED, "content scroll requires a full framebuffer");
   }
-  if (startPage > endPage || endPage >= _totalPages) {
+  if (!content && setup.endColumn < MAX_WIDTH && setup.endColumn >= _config.width) {
+    return Error(Err::UNSUPPORTED, "this panel has fewer columns than the scroll");
+  }
+  if (setup.startPage > setup.endPage || setup.endPage >= _totalPages) {
     return Error(Err::INVALID_CONFIG, "invalid page range");
   }
-  if (!isValidScrollSpeed(speed)) {
+  if (setup.startColumn > setup.endColumn || setup.endColumn >= _config.width ||
+      (content && setup.startColumn == setup.endColumn)) {
+    return Error(Err::INVALID_CONFIG, "invalid column range");
+  }
+  if (!isValidScrollSpeed(setup.speed)) {
     return Error(Err::INVALID_CONFIG, "invalid scroll speed");
   }
-  if (_config.maxWriteBytes < 8u) {
-    return Error(Err::BUFFER_OVERFLOW,
-                 "horizontal scroll setup exceeds write capacity");
-  }
-  return Ok();
-}
-
-Status SSD1315::_validateVerticalScroll(uint8_t startPage,
-                                        uint8_t endPage, ScrollSpeed speed,
-                                        uint8_t verticalOffset) const {
-  if (_config.width != MAX_WIDTH) {
-    return Error(Err::UNSUPPORTED, "hardware scroll requires 128-column panel");
-  }
-  if (startPage > endPage || endPage >= _totalPages) {
-    return Error(Err::INVALID_CONFIG, "invalid page range");
-  }
-  if (!isValidScrollSpeed(speed)) {
-    return Error(Err::INVALID_CONFIG, "invalid scroll speed");
-  }
-  if (verticalOffset > 63) {
-    return Error(Err::INVALID_CONFIG, "verticalOffset must be 0..63");
-  }
-  if (_verticalScrollRows == 0 || verticalOffset >= _verticalScrollRows) {
+  if (vertical && setup.verticalOffset >= _verticalScrollRows) {
     return Error(Err::INVALID_CONFIG,
                  "verticalOffset must be less than scroll area rows");
   }
-  if (_config.maxWriteBytes < 9u) {
-    return Error(Err::BUFFER_OVERFLOW,
-                 "vertical scroll setup exceeds write capacity");
+  if (!setup.horizontal && setup.verticalOffset == 0) {
+    return Error(Err::INVALID_CONFIG, "scroll without a direction");
+  }
+  if (_config.maxWriteBytes < (vertical ? 9u : 8u)) {
+    return Error(Err::BUFFER_OVERFLOW, "scroll setup exceeds write capacity");
   }
   return Ok();
 }
 
 Status SSD1315::startHorizontalScroll(bool left, uint8_t startPage, uint8_t endPage,
                                        ScrollSpeed speed) {
-  Status admission = _checkDirectI2cAdmission();
-  if (!admission.ok()) return admission;
-  if (!_initialized) return Error(Err::NOT_INITIALIZED, "not initialized");
-  Status st = startHorizontalScrollOperation(
-      _nextCompatibilityOptions(), left, startPage, endPage, speed);
-  return st.ok() ? _runBlockingAdmittedOperation() : st;
+  return _runBlockingAdmittedOperation(startHorizontalScrollOperation(
+      _nextCompatibilityOptions(), left, startPage, endPage, speed));
 }
 
 Status SSD1315::startVerticalScroll(bool left, uint8_t startPage, uint8_t endPage,
                                      ScrollSpeed speed, uint8_t verticalOffset) {
-  Status admission = _checkDirectI2cAdmission();
-  if (!admission.ok()) return admission;
-  if (!_initialized) return Error(Err::NOT_INITIALIZED, "not initialized");
-  Status st = startVerticalScrollOperation(
-      _nextCompatibilityOptions(), left, startPage, endPage, speed,
-      verticalOffset);
-  return st.ok() ? _runBlockingAdmittedOperation() : st;
+  return _runBlockingAdmittedOperation(startVerticalScrollOperation(
+      _nextCompatibilityOptions(), left, startPage, endPage, speed, verticalOffset));
+}
+
+Status SSD1315::startScroll(const ScrollSetup& setup) {
+  return _runBlockingAdmittedOperation(
+      startScrollOperation(_nextCompatibilityOptions(), setup));
+}
+
+Status SSD1315::scrollContent(bool left, uint8_t startPage, uint8_t endPage,
+                              uint8_t startColumn, uint8_t endColumn) {
+  if (_attached && _config.nowMs == nullptr) {
+    return Error(Err::INVALID_CONFIG, "blocking scroll requires nowMs callback");
+  }
+  return _runBlockingAdmittedOperation(startContentScrollOperation(
+      _nextCompatibilityOptions(), left, startPage, endPage, startColumn, endColumn));
+}
+
+/// Moves the framebuffer as the panel has moved its GDDRAM.
+void SSD1315::_moveContent() {
+  const ScrollSetup& s = _operationScroll;
+  const size_t moved = static_cast<size_t>(s.endColumn - s.startColumn);
+  const uint8_t empty = s.left ? s.endColumn : s.startColumn;
+  for (uint8_t page = s.startPage; page <= s.endPage; ++page) {
+    uint8_t* row = _buffer + static_cast<size_t>(page) * _config.width + s.startColumn;
+    memmove(row + (s.left ? 0 : 1), row + (s.left ? 1 : 0), moved);
+    row[empty - s.startColumn] = 0;
+    // Older changes have moved too. And nobody says where a remapped panel moves.
+    const bool whole = _config.flipX || (_dirtyPages & static_cast<uint8_t>(1u << page)) != 0;
+    markDirty(page, whole ? 0 : empty, whole ? 255 : empty);
+  }
+}
+
+/// True while the GDDRAM must not be used after a content scroll. The wait counts
+/// from the first time that the driver gets, and survives cancel, detach() and begin().
+bool SSD1315::_gddramRests(uint32_t nowMs) {
+  if (_gddramRestMs == 0) return false;
+  if (!_gddramRestStarted) {
+    _gddramRestStarted = true;
+    _gddramRestStartMs = nowMs;
+    return true;
+  }
+  if (!waitIsOver(nowMs, _gddramRestStartMs, _gddramRestMs, _config.clockStepMs)) return true;
+  _gddramRestMs = 0;
+  return false;
 }
 
 void SSD1315::_onScrollDeactivateResult(const Status& st) {
@@ -3608,6 +3697,7 @@ Status SSD1315::setVerticalScrollArea(uint8_t topFixedRows, uint8_t scrollRows) 
   if (!st.ok()) {
     _markControlStateDirty(st);
   } else {
+    _verticalScrollTop = topFixedRows;
     _verticalScrollRows = scrollRows;
   }
   return st;
@@ -3631,6 +3721,8 @@ Status SSD1315::setFadeMode(FadeMode mode, uint8_t interval) {
   Status st = _sendCommand2(cmd::SET_FADE_BLINK, arg);
   if (!st.ok()) {
     _markControlStateDirty(st);
+  } else {
+    _fade = arg;
   }
   return st;
 }
@@ -3645,6 +3737,8 @@ Status SSD1315::setZoom(bool enable) {
   Status st = _sendCommand2(cmd::SET_ZOOM, enable ? 0x01 : 0x00);
   if (!st.ok()) {
     _markControlStateDirty(st);
+  } else {
+    _zoom = enable;
   }
   return st;
 }

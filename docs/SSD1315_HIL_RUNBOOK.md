@@ -107,7 +107,7 @@ Manual monitor command:
 ### ESP-IDF
 
 Use an activated native ESP-IDF environment. CI covers ESP32-S2/S3 on IDF
-v5.3.5 and v5.5.5; Arduino's bundled IDF libraries do not validate this example.
+v5.5.5 and v6.1; Arduino's bundled IDF libraries do not validate this example.
 Build both targets, using clean build state when changing target or SDK:
 
 ```bash

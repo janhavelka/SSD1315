@@ -93,6 +93,8 @@ static constexpr uint8_t SCROLL_ACTIVATE = 0x2F;       ///< Activate scroll
 static constexpr uint8_t SET_VERT_SCROLL_AREA = 0xA3;  ///< Set vertical scroll area (+ 2 args)
 static constexpr uint8_t SCROLL_DUMMY = 0x00;          ///< Required dummy byte in scroll setup
 static constexpr uint8_t SCROLL_ONE_COL = 0x01;        ///< Vertical+horizontal setup: 1-column horizontal offset
+static constexpr uint8_t SCROLL_NO_COL = 0x00;         ///< Vertical+horizontal setup: no horizontal scroll
+static constexpr uint8_t CONTENT_SCROLL_DUMMY = 0x01;  ///< Required third byte of the content scroll setup
 static constexpr uint8_t SCROLL_COL_START = 0x00;      ///< Full-width scroll start column
 static constexpr uint8_t SCROLL_COL_END = 0x7F;        ///< Full-width scroll end column (127)
 

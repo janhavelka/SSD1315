@@ -25,8 +25,8 @@ Timing and Operation Model below.
 - **Partial updates** - dirty tracking with column-level granularity
 - **Page buffer mode** - u8g2-style iteration; a one-page 128x64 buffer uses
   128 bytes instead of a 1,024-byte full frame
-- **Hardware scroll** - horizontal and vertical scroll support on 128-column
-  SSD1315 panels
+- **Hardware scroll** - horizontal and vertical scroll of any page and column
+  range, and content scroll by single columns
 - **Command access** - supported SSD1315 write-command constants, helpers, and
   raw write passthrough for the driver-supported command surface
 - **Deterministic memory option** - use a caller-supplied framebuffer for
@@ -401,6 +401,7 @@ For a 128x64 full buffer:
 | Shutdown | Pump already OFF / internal pump | 1 / 2 |
 | Horizontal scroll | `maxWriteBytes>=8` | 3 without a rewrite, up to `3 + (height/8)*(2 + 128)` with one |
 | Vertical scroll | `maxWriteBytes>=9` | 3 without a rewrite, up to `3 + (height/8)*(2 + 128)` with one |
+| Content scroll | `maxWriteBytes>=8` | 1 plus a wait of two frames without I2C |
 
 The display-on timing interval is a zero-I2C phase after the final command. Its
 cooperative timer is latched by the first owner poll after the synchronous
@@ -600,11 +601,24 @@ transfer requires resynchronizing panel controls. Drawing during the rewrite
 can leave changes dirty for a later flush. If `clearDirty()` prevents full
 coverage, the start fails with `STATE_ERROR` before setup.
 
-Hardware scroll is currently supported only for 128-column SSD1315
-configurations. Non-128-wide panels may still draw and flush with their
-configured width, but scroll setup returns `UNSUPPORTED` until that geometry is
-tested. `startVerticalScroll()` validates its vertical offset against the
-current vertical scroll area configured by `setVerticalScrollArea()`.
+`startHorizontalScroll()` and `startVerticalScroll()` and their cooperative forms
+scroll all 128 columns and return `UNSUPPORTED` on a narrower panel.
+`startScroll()` and `startScrollOperation()` take a `ScrollSetup` with every
+setting of the chip: one column per step or none (only vertical), direction,
+pages, speed, vertical offset and the first and last column. A narrower panel
+scrolls with its own columns:
+
+```cpp
+SSD1315::ScrollSetup setup;
+setup.left = true;
+setup.endPage = 7;
+setup.endColumn = cfg.width - 1;
+SSD1315::Status st = display.startScroll(setup);
+```
+
+The data sheet says that the horizontal scroll is made for 128 columns. Look at
+the panel when you use fewer. The vertical offset must be less than the rows of
+the current vertical scroll area, see `setVerticalScrollArea()`.
 Initialization/resync explicitly commands a full-height area and resets fade,
 zoom, and hardware scroll. `setVerticalScrollArea()` rejects zero rows, an area
 beyond panel height, and `startLine >= scrollRows` before I2C. The new row
@@ -622,6 +636,33 @@ but a blocking start directly after wake can end the display-on guard early.
 Let the guard finish with `tick()` first. The driver supplies
 the request ID internally. For caller-controlled IDs, deadlines and
 cancellation, use the cooperative `...ScrollOperation()` APIs.
+
+### Content Scroll
+
+`scrollContent()` and `startContentScrollOperation()` move the content of some
+pages by one column, once. The chip moves its own RAM, and the driver moves the
+framebuffer with it. Only the new column must be sent, so a running chart needs
+few bytes:
+
+```cpp
+// One new column at the right edge of pages 2 to 5
+SSD1315::Status st = display.scrollContent(true, 2, 5);
+if (st.ok()) {
+  display.drawVLine(127, 47 - value, value + 1);
+  st = display.requestFlush();
+}
+```
+
+The new column is empty in the framebuffer and dirty. With `flipX` or with older
+unsent changes the driver sends the whole pages, because the data sheet does not
+say how the segment remap changes this scroll. After the command the chip needs
+two frames before its RAM can be used again. The driver takes the longest time
+that the data sheet allows for the configured clock, about 24 ms with the
+default. This wait also holds the next flush after `cancelOperation()`,
+`detach()` or `begin()` with the same object.
+
+A content scroll needs the full framebuffer, a panel that is on and no running
+scroll. `scrollContent()` needs `Config::nowMs`.
 
 ### Panel Control Dirty State
 
@@ -696,9 +737,9 @@ page-buffer recovery procedure above.
 Address NACK proves the raw command had no effect and retains the model. Data
 NACK, timeout, or bus error is ambiguous and invalidates modeled control, power,
 and the complete-GDDRAM baseline. Direct wake is rejected until resync.
-`SCROLL_RIGHT_ONE_COL` (`0x2C`) and `SCROLL_LEFT_ONE_COL` (`0x2D`)
-are exposed as raw constants only; no high-level helper enforces the datasheet's
-two-frame delay requirement for consecutive content-scroll use.
+Use `scrollContent()` for `SCROLL_RIGHT_ONE_COL` (`0x2C`) and
+`SCROLL_LEFT_ONE_COL` (`0x2D`). After a raw write of them the driver does not wait
+for the two frames and its framebuffer does not move.
 
 ## Chip Functions
 
@@ -712,10 +753,10 @@ them. The header table at the `SSD1315` class lists all calls that write.
 | 20h | Memory addressing mode | No call: every initialization selects the horizontal mode, which needs the fewest commands. |
 | 21h, 22h | Column and page window of a transfer | `startFlush()`, `requestFlush()`, `requestFlushRect()` |
 | 23h | Fade out and blinking, 16 intervals | `setFadeMode()` |
-| 26h, 27h | Horizontal scroll, 8 speeds | `startHorizontalScrollOperation()`, `startHorizontalScroll()` |
-| 29h, 2Ah | Vertical and horizontal scroll | `startVerticalScrollOperation()`, `startVerticalScroll()` |
-| 2Ch, 2Dh | Content scroll by one column | No call: send the raw command, then wait for two frames. |
-| 2Eh, 2Fh | Stop and start of a scroll | `stopScroll()`, `startHorizontalScrollOperation()`, `startVerticalScrollOperation()` |
+| 26h, 27h | Horizontal scroll, 8 speeds, any range of pages and columns | `startScrollOperation()`, `startScroll()`, `startHorizontalScrollOperation()`, `startHorizontalScroll()` |
+| 29h, 2Ah | Vertical scroll with or without horizontal scroll | `startScrollOperation()`, `startScroll()`, `startVerticalScrollOperation()`, `startVerticalScroll()` |
+| 2Ch, 2Dh | Content scroll by one column | `startContentScrollOperation()`, `scrollContent()` |
+| 2Eh, 2Fh | Stop and start of a scroll | `stopScroll()`, `startScrollOperation()`, `startScroll()` |
 | 40h-7Fh | Display start line, `Config::startLine` | `begin()`, `startInitialize()` |
 | 81h | Contrast, 255 steps | `setContrast()`, `setBrightness()` |
 | 8Dh | Charge pump, 3 voltages or off, `Config::chargePumpVoltage` | `begin()`, `startInitialize()`, `startShutdown()` |
@@ -984,6 +1025,12 @@ Status startVerticalScrollOperation(const OperationOptions& options,
                                     bool left, uint8_t startPage,
                                     uint8_t endPage, ScrollSpeed speed,
                                     uint8_t verticalOffset);
+Status startScrollOperation(const OperationOptions& options,
+                            const ScrollSetup& setup);
+Status startContentScrollOperation(const OperationOptions& options, bool left,
+                                   uint8_t startPage, uint8_t endPage,
+                                   uint8_t startColumn = 0,
+                                   uint8_t endColumn = 127);
 Status pollOperation(uint32_t nowMs, uint8_t maxTransactions,
                      uint16_t byteBudget = 0);
 Status cancelOperation();            // Zero I2C
@@ -1050,6 +1097,9 @@ Status startHorizontalScroll(bool left, uint8_t startPage, uint8_t endPage,
                              ScrollSpeed speed = ScrollSpeed::FRAMES_5);
 Status startVerticalScroll(bool left, uint8_t startPage, uint8_t endPage,
                            ScrollSpeed speed, uint8_t verticalOffset);
+Status startScroll(const ScrollSetup& setup);
+Status scrollContent(bool left, uint8_t startPage, uint8_t endPage,
+                     uint8_t startColumn = 0, uint8_t endColumn = 127);
 Status stopScroll();
 Status setVerticalScrollArea(uint8_t topFixedRows, uint8_t scrollRows);
 Status setFadeMode(FadeMode mode, uint8_t interval = 0);
@@ -1179,10 +1229,8 @@ diagnostic scan's separate timeout bounds.
 The two normal Arduino environments pin pioarduino `55.03.311`, which
 provides Arduino-ESP32 3.3.11 and ESP-IDF libraries 5.5.5. The ESP32-S3
 environment uses the exact `esp32-s3-devkitc1-n16r8` board definition (16 MB
-flash, 8 MB octal PSRAM). `compat_pioarduino_54_s3` is a build-only regression
-environment for the earlier `54.03.20` stack. It is not used for
-normal builds or HIL. The ESP-IDF component manifest supports `>=5.3.0,<6.0.0`;
-CI defines native-example builds for S2/S3 with v5.3.5 and v5.5.5.
+flash, 8 MB octal PSRAM). The ESP-IDF component needs ESP-IDF 5.5.5 or newer;
+CI builds the native example for S2/S3 with v5.5.5 and v6.1.
 An Arduino build uses bundled ESP-IDF libraries; it does not validate the
 native ESP-IDF example. That example needs its own `idf.py` build below.
 
@@ -1200,7 +1248,6 @@ compiler-path workaround to this library. On other operating systems, replace
 # Build specific environment
 .\scripts\pio.cmd run -e esp32s3dev
 .\scripts\pio.cmd run -e esp32s2dev
-.\scripts\pio.cmd run -e compat_pioarduino_54_s3
 
 # Run host/native tests (the native environment is a test target)
 .\scripts\pio.cmd test -e native
@@ -1217,7 +1264,7 @@ idf.py -C examples/espidf_basic build
 ```
 
 Use `esp32s2` instead of `esp32s3` for the other supported native target.
-For the complete CI matrix, repeat in clean ESP-IDF v5.3.5 and v5.5.5
+For the complete CI matrix, repeat in clean ESP-IDF v5.5.5 and v6.1
 environments with separate build/configuration state for each SDK/target pair.
 See [the IDF guide](docs/IDF_PORT.md) for the native adapter contract.
 
@@ -1235,7 +1282,6 @@ python tools/run_ssd1315_hil.py --dry-run --mode all --soak-ops 10
 .\scripts\pio.cmd test -e native
 .\scripts\pio.cmd run -e esp32s3dev
 .\scripts\pio.cmd run -e esp32s2dev
-.\scripts\pio.cmd run -e compat_pioarduino_54_s3
 .\scripts\pio.cmd pkg pack
 python tools/check_package_contents.py
 doxygen Doxyfile
@@ -1279,7 +1325,7 @@ profile. The following limits are part of the current API:
 | --- | --- |
 | Controller | SSD1315 only. The default profile sends SSD1315-specific `SET_IREF`; no SSD1306 compatibility profile is implemented. |
 | Geometry | Software accepts widths `1..128` and heights `16..64` in steps of 8. Flushes use GDDRAM columns `0..width-1`; modules requiring a nonzero column offset need a separate implementation and validation. Accepted geometry does not establish module compatibility. |
-| Hardware scroll | Requires width 128; narrower configurations return `UNSUPPORTED`. |
+| Hardware scroll | The short calls require width 128 and return `UNSUPPORTED` on narrower panels. `startScroll()` takes the columns of the panel; the data sheet names 128 columns as the design case. |
 | Page-buffer recovery | `startResync()` and `recover()` require a full framebuffer. With a page buffer, initialize off, render/flush every window, then explicitly wake. |
 | Module wiring | Select power, COM pins, remap and IREF for the actual module. Profiles do not discover wiring or controller identity. |
 

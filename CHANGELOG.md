@@ -13,6 +13,16 @@ later removed. Use [README.md](README.md) for current contracts and
 
 ### Added
 
+- Content scroll by one column (`0x2C`, `0x2D`): `startContentScrollOperation()`
+  and the blocking `scrollContent()`. The framebuffer moves with the panel, and
+  the driver keeps the wait of two frames that the data sheet asks for, also
+  after a cancel and a new `begin()`.
+- `startScrollOperation()` and `startScroll()` with a `ScrollSetup`: every setting
+  of the chip, so also a scroll without a horizontal step, a range of columns and
+  a scroll on a panel with fewer than 128 columns. The four calls that exist keep
+  their behavior.
+- `SettingsSnapshot` shows `zoom`, `fade`, `verticalScrollTop` and
+  `verticalScrollRows`.
 - `Config::clockStepMs` (default 1) for a clock with a coarser step, for example a
   FreeRTOS tick count.
 - A table of the calls that write at the `SSD1315` class, and a table of the chip
@@ -21,6 +31,8 @@ later removed. Use [README.md](README.md) for current contracts and
 
 ### Changed
 
+- The oldest supported ESP-IDF is 5.5.5. CI builds the native example with 5.5.5
+  and 6.1. The Arduino check on the older 54.03.20 platform is gone.
 - The display-on guard is rounded up to whole clock steps and gets one step more,
   because its start can lie inside of a step. With the default it is 1 ms longer.
 - A deadline of an operation counts as a time limit from the first poll on. A

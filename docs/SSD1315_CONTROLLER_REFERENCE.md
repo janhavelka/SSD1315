@@ -469,8 +469,12 @@ and `vcomh`.
   For `0xA3`, require `topFixedRows + scrollRows <= height` and
   `startLine < scrollRows`. The row count must also exceed the active
   vertical offset (Table 1-1, notes 2 and 3a, PDF pp. 42–43).
-- Hardware scroll requires 128 columns (`0x00`..`0x7F`).
-  After `0x2E` stops an active scroll, the driver requires a full rewrite
+- Scroll columns satisfy `0 <= start <= end < width`, the content scroll needs
+  `start < end`. The calls without a column range need all 128 columns.
+- After `0x2C` or `0x2D` the driver leaves the GDDRAM alone for two frames of the
+  slowest clock that the data sheet allows. The data sheet asks for two frames
+  between two of these commands (Table 1-1, PDF p. 44).
+- After `0x2E` stops an active scroll, the driver requires a full rewrite
   before setup and `0x2F`. RAM access is prohibited during scrolling
   (Table 1-1 and §§1.3.3–1.3.4, PDF pp. 43 and 58). A pending rewrite
   requires a full buffer and modeled power ON or OFF for the scroll operation
