@@ -6,9 +6,10 @@ Source revisions, configuration, artifacts, measured outcomes and coverage
 limits identify what each run establishes; the records do not qualify later
 code automatically.
 
-Use the [HIL runbook](SSD1315_HIL_RUNBOOK.md) for the current procedure and
-per-target evidence form. Command counts below describe the plans used on the
-recorded dates.
+Use the [HIL runbook](SSD1315_HIL_RUNBOOK.md) for the current procedure. All records
+below come from the runner and the console of their dates, which are replaced since then.
+No board was tested with the present ones yet. Command counts below describe the plans
+used on the recorded dates.
 
 ## Recorded Evidence
 
@@ -135,6 +136,7 @@ historical device/serial evidence, not v4 qualification.
 | Shared-bus presence | `0x3C`, `0x41`, `0x50`, `0x51` ACKed | `0x3C`, `0x51` ACKed | Production owner scheduling and fault isolation |
 | Cooperative v4 owner API | Host fault tests only | Not applicable | Dedicated `attach/start/poll/result` hardware fixture |
 | One-attempt callback/deadline/cancel | Host fault tests only | Not applicable | Hardware owner/result trace |
+| Content scroll, scroll with `flipX`, oscillator codes below 8 | Not run | Not run | Section 6 of the runbook |
 | Page-buffer-off presentation | Host tests; CLI page iteration serial PASS | Not applicable | Visual owner-fixture evidence |
 | Reset pin | Unknown | Unknown | Board-owned reset timing test |
 | Missing/unplugged display | Not run | Not run | Safe absence/reconnect run |
@@ -171,7 +173,7 @@ builds and host tests do not close them.
 - Serial success proves only that the firmware and CLI observed successful
   transactions/status. It does not prove pixels, voltage, current, temperature,
   reset, or absence behavior.
-- `recover()`/`reset` in the diagnostic is software resynchronization. Hardware
+- `recover()` is software resynchronization. Hardware
   `RES#`, bus recovery, locking, and scheduling remain application-owned.
 - Failed control sequences require full resync before trusting modeled panel
   state, and failed flushes must retain dirty data for retry.

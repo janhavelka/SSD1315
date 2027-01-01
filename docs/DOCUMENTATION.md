@@ -12,8 +12,8 @@
 - [IDF_PORT.md](IDF_PORT.md): ESP-IDF component and native example notes.
 - [SSD1315_CONTROLLER_REFERENCE.md](SSD1315_CONTROLLER_REFERENCE.md): controller command, timing, power-sequence,
   GDDRAM, and Wisevision module facts the driver relies on.
-- [SSD1315_HIL_RUNBOOK.md](SSD1315_HIL_RUNBOOK.md): hardware-in-the-loop procedure, runner options, and
-  the per-target evidence form.
+- [SSD1315_HIL_RUNBOOK.md](SSD1315_HIL_RUNBOOK.md): how to test a board: wiring, bench file, both plans,
+  and what a person must do by hand.
 - [SSD1315_HARDWARE_VALIDATION.md](SSD1315_HARDWARE_VALIDATION.md): dated hardware evidence, setup and artifact
   identity, measured outcomes, limitations, and remaining qualification work.
 

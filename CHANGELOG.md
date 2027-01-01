@@ -36,6 +36,8 @@ later removed. Use [README.md](README.md) for current contracts and
   `textat`, `hline`, `flush all`, `scroll`, `move`, `probe <address>`, `addr`,
   `busrecover` and the `own` commands for the cooperative operations. `cancel` stops
   every command that runs.
+- `tools/test_ssd1315_plan.py` runs the plans of the hardware test against the shipped
+  console with a model of the panel, and again with one fault each that must not pass.
 
 ### Changed
 
@@ -45,7 +47,6 @@ later removed. Use [README.md](README.md) for current contracts and
   command blocks the input. OK comes after the panel has taken the whole picture. The
   driver codes `BUSY` and `CANCELLED` are shown as `DRIVER_BUSY` and
   `DRIVER_CANCELLED`, because the short words belong to the command that runs.
-  `tools/run_ssd1315_hil.py` still speaks to the old console.
 - The console puts a picture with more than half of the pixels on out after 10 s,
   because an OLED ages. It starts also without a panel and says so.
 - These console words do something else than before:
@@ -70,6 +71,12 @@ later removed. Use [README.md](README.md) for current contracts and
   | `probe` | Showed the health before and after | Only if the chip answers |
   | Numbers | Cut or wrapped when too large | Refused |
 
+- `tools/run_ssd1315_hil.py` is new, on the shared runner in `tools/testkit/`. It needs
+  a bench file (`docs/hil/bench.example.json`) that names the board. The plan `normal`
+  sends every command, compares all settings after each change, puts them back and ends
+  with one verdict and exit code. The plan `picture` asks a person what the panel shows.
+  The options `--mode`, `--soak-ops`, `--interactive-visual` and the other old ones are
+  gone, [the runbook](docs/SSD1315_HIL_RUNBOOK.md) has the new ones.
 - The examples run I2C at 380 kHz instead of 400 kHz, because the ESP32 holds SCL
   low for less than the 1300 ns of Fast mode at 400 kHz.
 - The Arduino monitor uses DTR only on the ESP32-S2. Elsewhere DTR and RTS select
@@ -159,6 +166,7 @@ later removed. Use [README.md](README.md) for current contracts and
   `IdfI2cTransport`, `I2cScanner.h`, `CommandHandler.h`, `HealthDiag.h`, `CliStyle.h`,
   `BuildConfig.h` and `Log.h`). `examples/common/Ssd1315Bus.h` replaces the transport
   for both frameworks.
+- `tools/test_hil_runner_parser.py`, the test of the old hardware test runner.
 - Remove unused internal driver code and unused test scaffolding.
 - Retire completed prompts, their queue and resolved audits to Git history.
   The [hardware ledger](docs/SSD1315_HARDWARE_VALIDATION.md) tracks the

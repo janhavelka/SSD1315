@@ -1042,30 +1042,20 @@ requests with a checksum. The native test compares this list with the console.
 
 Second names: `ver`, `begin`, `settings`, `config`, `drv`, `counters`, `soak`.
 
-The HIL runner classifies serial responses and records configuration and health
-counters. Match expectations to the fields printed by `version`. For example,
-the Arduino build reports a short Git commit and chip model. Visual observations
-remain operator-owned. During a duration soak, the runner can retry selected
-read-only serial commands after incomplete output. It never retries display
-writes or explicit device failures.
+### Test a board
 
-For a reset-and-capture run, pass `--require-startup --startup-wait 0` to
-validate the complete original startup before the first command. The runner
-retains bounded live output and rejects incomplete health/workload records,
-crashes and ambiguous completion before sending another command. A successful
-serial result does not establish visual correctness.
-
-Preview the combined smoke, functional, retention and soak plan without a
-device. Benchmark and Arduino extended checks have separate modes.
+`tools/run_ssd1315_hil.py` sends the commands of the console to a board, compares the
+answers and all settings, and ends with one verdict. Its plan `normal` needs nobody. The
+panel cannot be read over I2C, so the plan `picture` asks a person what it shows, with a
+verdict of its own.
 
 ```powershell
-python tools/run_ssd1315_hil.py --dry-run --mode all --soak-ops 10
+python tools/run_ssd1315_hil.py --bench docs/hil/bench.example.json --dry-run --full
 ```
 
-See [the HIL runbook](docs/SSD1315_HIL_RUNBOOK.md) for command plans, soak
-options, retry boundaries, visual checklists, artifact handling, and failure
-interpretation. Raw transcripts remain ignored under `hil_logs/`; only the
-maintained evidence summary is committed.
+See [the HIL runbook](docs/SSD1315_HIL_RUNBOOK.md) for the wiring, the bench file and both
+plans. CI runs them against the console with a model of the panel, and again with faults
+that must not pass. That is no hardware evidence.
 
 ### Example Helpers (`examples/common/`)
 
@@ -1356,9 +1346,11 @@ python tools/check_idf_example_contract.py
 python tools/testkit/check_copy.py
 python scripts/generate_version.py check
 python -B tools/test_generate_version.py
-python -B tools/test_hil_runner_parser.py
+python tools/testkit/check_results.py
+python -B tools/test_ssd1315_plan.py
 python -B tools/test_package_contents.py
-python tools/run_ssd1315_hil.py --dry-run --mode all --soak-ops 10
+python tools/run_ssd1315_hil.py --bench docs/hil/bench.example.json --dry-run --full
+python tools/run_ssd1315_hil.py --bench docs/hil/bench.example.json --dry-run --full --plan picture
 .\scripts\pio.cmd test -e native -e native_console
 .\scripts\pio.cmd run -e esp32s3dev
 .\scripts\pio.cmd run -e esp32s2dev
@@ -1411,8 +1403,8 @@ profile. The following limits are part of the current API:
 
 Serial hardware-in-the-loop evidence for ESP32-S3 and ESP32-S2 is recorded in
 [docs/SSD1315_HARDWARE_VALIDATION.md](docs/SSD1315_HARDWARE_VALIDATION.md).
-Those dated Arduino diagnostic runs record serial-reported command completion
-for their exact source and setup; they do not qualify later revisions, native
+Those dated runs come from an older runner and console. They record the completion of
+commands for their exact source and setup, as the serial port showed it; they do not qualify later revisions, native
 ESP-IDF hardware, or cooperative bus-owner scheduling. Panel identity, visual,
 electrical, fault/recovery, reset-pin, and representative multi-unit soak results
 remain open before field-grade qualification. Use
@@ -1429,7 +1421,7 @@ remain open before field-grade qualification. Use
 - `examples/README.md` - the diagnostic console
 - [docs/IDF_PORT.md](docs/IDF_PORT.md) - ESP-IDF component and example notes
 - [docs/SSD1315_CONTROLLER_REFERENCE.md](docs/SSD1315_CONTROLLER_REFERENCE.md) - controller and module facts the driver relies on
-- [docs/SSD1315_HIL_RUNBOOK.md](docs/SSD1315_HIL_RUNBOOK.md) - hardware validation procedure and per-target evidence form
+- [docs/SSD1315_HIL_RUNBOOK.md](docs/SSD1315_HIL_RUNBOOK.md) - how to test a board
 - [docs/SSD1315_HARDWARE_VALIDATION.md](docs/SSD1315_HARDWARE_VALIDATION.md) - hardware evidence ledger
 
 ## License

@@ -48,12 +48,11 @@ python -B tools/check_driver_tables.py
 python -B tools/check_cli_contract.py
 python -B tools/check_idf_example_contract.py
 python -B tools/testkit/check_copy.py
-python -B tools/test_hil_runner_parser.py
+python -B tools/testkit/check_results.py
+python -B tools/test_ssd1315_plan.py
 python -B tools/test_package_contents.py
-python -B tools/run_ssd1315_hil.py --dry-run
-foreach ($mode in 'smoke','functional','retention','benchmark','arduino-extended','soak','all') {
-  python -B tools/run_ssd1315_hil.py --dry-run --mode $mode --soak-ops 10
-}
+python -B tools/run_ssd1315_hil.py --bench docs/hil/bench.example.json --dry-run --full
+python -B tools/run_ssd1315_hil.py --bench docs/hil/bench.example.json --dry-run --full --plan picture
 .\scripts\pio.cmd test -e native -e native_console
 .\scripts\pio.cmd run -e esp32s3dev
 .\scripts\pio.cmd run -e esp32s2dev

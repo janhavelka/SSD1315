@@ -80,6 +80,9 @@ jobs:
       - name: Run native tests
         run: pio test -e native -e native_console
 
+      - name: Run the hardware test plans against the model of the panel
+        run: python -B tools/test_ssd1315_plan.py
+
   validate-library:
     runs-on: ubuntu-latest
     steps:
@@ -111,17 +114,11 @@ jobs:
           python scripts/generate_version.py check
           python -B tools/test_generate_version.py
 
-      - name: Validate HIL tooling contracts
+      - name: Check the hardware test plans and their stored results
         run: |
-          python -B tools/test_hil_runner_parser.py
-          python tools/run_ssd1315_hil.py --dry-run
-          python tools/run_ssd1315_hil.py --dry-run --mode smoke
-          python tools/run_ssd1315_hil.py --dry-run --mode functional
-          python tools/run_ssd1315_hil.py --dry-run --mode retention
-          python tools/run_ssd1315_hil.py --dry-run --mode benchmark --soak-ops 10
-          python tools/run_ssd1315_hil.py --dry-run --mode arduino-extended
-          python tools/run_ssd1315_hil.py --dry-run --mode soak --soak-ops 10
-          python tools/run_ssd1315_hil.py --dry-run --mode all --soak-ops 10
+          python tools/run_ssd1315_hil.py --bench docs/hil/bench.example.json --dry-run --full
+          python tools/run_ssd1315_hil.py --bench docs/hil/bench.example.json --dry-run --full --plan picture
+          python tools/testkit/check_results.py
 
       - name: Build API documentation
         run: doxygen Doxyfile

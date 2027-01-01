@@ -77,10 +77,11 @@ python tools/check_idf_example_contract.py
 python tools/testkit/check_copy.py
 python scripts/generate_version.py check
 python -B tools/test_generate_version.py
-python tools/test_hil_runner_parser.py
+python tools/testkit/check_results.py
+python -B tools/test_ssd1315_plan.py
 python -B tools/test_package_contents.py
-python tools/run_ssd1315_hil.py --dry-run --mode benchmark --soak-ops 10
-python tools/run_ssd1315_hil.py --dry-run --mode arduino-extended
+python tools/run_ssd1315_hil.py --bench docs/hil/bench.example.json --dry-run --full
+python tools/run_ssd1315_hil.py --bench docs/hil/bench.example.json --dry-run --full --plan picture
 doxygen Doxyfile
 git diff --check
 ```
@@ -89,6 +90,10 @@ A change of a console command also changes `test/test_console/session.txt` and t
 list in `README.md`. Both are written again by the built test with `--write`, for
 example `.pio\build\native_console\program.exe --write`. Read the difference before
 you commit it.
+
+A new or changed console command also needs its row in `COMMANDS` and a case in
+`tools/run_ssd1315_hil.py`. `python tools/test_ssd1315_plan.py <part of a name>` runs only
+some of the boards and faults.
 
 Changes to packaging should also run `.\scripts\pio.cmd pkg pack` on Windows
 (or `pio pkg pack` elsewhere), followed by

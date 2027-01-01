@@ -114,9 +114,10 @@ examples/
       └── testkit/           - Copy of the shared console and bus, never edit it here
 test/test_driver/    - Native Unity suite of the driver
 test/test_console/   - The shipped console with a model of the panel
+test/hil/            - The console with the model as a program, for the PC test of the hardware plan
 test/testkit/        - Copy of the shared test helper, never edit it here
-tools/               - Static contract checkers and the HIL runner
-tools/testkit/       - Check of the copied parts, never edit it here
+tools/               - Static contract checkers and the plan of the hardware test
+tools/testkit/       - Copy of the shared hardware test runner, never edit it here
 scripts/             - Build-time helpers (generate_version.py, pio.cmd)
 docs/                - Procedures, datasheet extracts, and hardware evidence
 platformio.ini       - Build environments (uses build_src_filter)

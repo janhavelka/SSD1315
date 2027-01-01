@@ -1,0 +1,11 @@
+{
+ "format": "hil-bench", "format_version": 1,
+ "board": "a1b2c3", "label": "bench-01", "target": "esp32s3",
+ "baud": 115200, "dtr": false,
+ "part": "128x64 module of 0.96 inch, marking on its flat cable", "part_proof": "person",
+ "probe": {"addr": "0x3c"},
+ "supply_mv": 3300, "wiring": "SDA 8, SCL 9, pull-ups 4k7, RES# to an RC circuit", "other_devices": [],
+ "allowed_classes": ["setting", "load", "bus"],
+ "off": ["off"], "load": {"text": "only the panel", "max_on_s": 30},
+ "operator": "initials"
+}

@@ -36,6 +36,7 @@ REQUIRED_SUFFIXES = {
     "docs/SSD1315_CONTROLLER_REFERENCE.md",
     "docs/SSD1315_HARDWARE_VALIDATION.md",
     "docs/SSD1315_HIL_RUNBOOK.md",
+    "docs/hil/bench.example.json",
     "docs/extracted-md/00_document_inventory.md",
     "docs/extracted-md/01_chip_overview.md",
     "docs/extracted-md/02_pinout_and_signals.md",
@@ -66,6 +67,8 @@ REQUIRED_SUFFIXES = {
     "examples/espidf_basic/sdkconfig.defaults",
     "examples/espidf_basic/sdkconfig.defaults.esp32s2",
     "examples/espidf_basic/sdkconfig.defaults.esp32s3",
+    "tools/run_ssd1315_hil.py",
+    "tools/testkit/__init__.py",
 }
 
 FORBIDDEN_PARTS = {

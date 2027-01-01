@@ -73,6 +73,7 @@
       "tools/*.py",
       "tools/testkit/**",
       "docs/*.md",
+      "docs/hil/*.json",
       "docs/extracted-md/*.md"
     ]
   }
