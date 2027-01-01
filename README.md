@@ -381,8 +381,9 @@ if (admitted && !st.inProgress()) {
 `pollOperation()` accepts 0–8 callback slots per call. Zero evaluates deadlines
 and local phases without I2C. A shared-bus owner normally passes
 `maxTransactions = 1`, guaranteeing at most one transport
-callback and at most one physical bus transaction. An adapter may fail before
-bus access (for example while taking its application-owned lock); OK alone
+callback and at most one physical bus transaction (with a `maxWriteBytes` below 16
+see the NOP bytes in "Panel Control Dirty State"). An adapter may fail before bus
+access (for example while taking its application-owned lock); OK alone
 confirms a complete bus transaction. Deadline-bearing operations are limited
 to one attempt per poll even if a larger maximum is supplied, so later attempts
 cannot reuse stale caller time. A zero or omitted `byteBudget` selects
@@ -394,7 +395,7 @@ For a 128x64 full buffer:
 
 | Operation | Capacity / budget | Maximum transport callbacks |
 | --- | --- | ---: |
-| Initialize off | Any valid capacity | 17 |
+| Initialize off | `maxWriteBytes>=9`, below it up to 3 more | 17 |
 | Full resync | `maxWriteBytes=129`, payload budget 128 | 42: 17 init + 8 x (column, page, data) + display-on |
 | Full resync | Default `maxWriteBytes=65` and payload budget 128 | 50 |
 | Full resync | One transaction per poll, `P=min(effective budget,maxWriteBytes-1)`, `N=height/8` | `18 + N*(2 + ceil(width/P))` |
@@ -662,7 +663,8 @@ two frames before its RAM can be used again. The driver takes two frames of the
 slowest oscillator, about 24 ms with the default. The data sheet gives this
 number only for `oscFrequency` 8. For 0 to 7 the driver assumes at least half of
 it, so look at the panel when you use them. The wait also holds the next flush
-after `cancelOperation()`, `detach()` or `begin()` with the same object.
+after `cancelOperation()`, `detach()` or `begin()` with the same object. After a restart
+of the host nobody knows about it: wait two frames before `begin()` if that can happen.
 
 A content scroll needs the full framebuffer, a panel that is on and no running
 scroll. After `stopScroll()` flush the whole frame first, before that it returns
@@ -698,6 +700,15 @@ if (display.controlStateDirty()) {
   // interval are already complete.
 }
 ```
+
+A bus error or a restart of the host can also cut a command, and nothing says that
+a Stop ends it for the chip. The chip could then take the next command as an argument, and a
+`DISPLAY_OFF` would be lost although every byte had its ACK. So the first command of each
+initialization, and the next command after an error that is no address NACK, starts with
+seven NOP bytes (`E3h`) in the same transfer. All other commands stay as they are. If
+command and NOP bytes do not fit into `maxWriteBytes`, the NOP bytes go first in up to
+three callbacks of their own, in the same poll. If one of them fails, its error is the
+result and the command is not sent.
 
 Call `invalidatePanelState()` after every pulse on `RES#`, after a loss of the
 panel supply and after another program wrote to this panel. The driver cannot
@@ -782,7 +793,7 @@ them. The header table at the `SSD1315` class lists all calls that write.
 | D9h | Pre-charge phases, `Config::prechargePhase1` and `Config::prechargePhase2` | `begin()`, `startInitialize()` |
 | DAh | COM pins, `Config::comPins` | `begin()`, `startInitialize()` |
 | DBh | VCOMH level, `Config::vcomh` | `begin()`, `startInitialize()` |
-| E3h | NOP | `probe()` |
+| E3h | NOP | `probe()`, and before the first command of an initialization and after an error |
 | Data | GDDRAM write | `getBuffer()`, `markDirtyRect()`, `startFlush()` |
 | Address | 3Ch or 3Dh, `Config::i2cAddress` | `attach()`, `begin()` |
 | RES# | Reset | No call: the pin belongs to the board. Call `invalidatePanelState()` after a pulse. |

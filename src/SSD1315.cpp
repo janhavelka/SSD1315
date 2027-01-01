@@ -312,6 +312,7 @@ OperationKind scrollKind(const ScrollSetup& setup) {
 
 static constexpr size_t FLUSH_DATA_CHUNK_BYTES = 128;
 static constexpr size_t COMMAND_LIST_MAX_BYTES = 32;
+static constexpr size_t MOST_ARGUMENTS = 7;  // of one command: 29h and 2Ah
 static constexpr size_t TEXT_MAX_CHARS = 512;
 static constexpr uint8_t INIT_STEP_COUNT = 17;
 static constexpr uint8_t MAX_POLL_TRANSACTIONS = 8;
@@ -557,7 +558,43 @@ void SSD1315::_cooperativeYield() const {
   }
 }
 
+// A command that came only in part, because of a bus error or a restart of the host, leaves
+// the panel waiting for arguments, and nothing says that a Stop ends this. The next command
+// would be taken as one of them. So seven NOP bytes go first when that can be.
+//
+// The open command then runs with E3h as its arguments: contrast 227, zoom on, pump off, fade
+// out, a wrong window, size, clock, scroll area or scroll, or one content scroll somewhere. None
+// of this stays behind an OK. The window is sent before each page and a scroll setup before each
+// start. After an error of any other command the driver says "unknown" until initialize or resync
+// has sent everything again, and a content scroll also asks for the whole picture and its wait.
 Status SSD1315::_i2cWriteRaw(const uint8_t* data, size_t len) {
+  if (data == nullptr || len == 0 || data[0] != cmd::CTRL_COMMAND) return _i2cWriteOnce(data, len);
+  uint8_t closed[1 + MOST_ARGUMENTS + COMMAND_LIST_MAX_BYTES] = {cmd::CTRL_COMMAND};
+  if (_commandMayBeOpen) {
+    memset(closed + 1, cmd::NOP, MOST_ARGUMENTS);
+    if (len + MOST_ARGUMENTS <= std::min<size_t>(_config.maxWriteBytes, sizeof(closed))) {
+      memcpy(closed + 1 + MOST_ARGUMENTS, data + 1, len - 1);
+      data = closed;
+      len += MOST_ARGUMENTS;
+    } else {
+      for (size_t left = MOST_ARGUMENTS; left > 0;) {
+        const size_t part = std::min<size_t>(left, maxDataBytesForWriteCapacity(_config.maxWriteBytes));
+        const Status st = _i2cWriteOnce(closed, part + 1);
+        if (!st.ok()) return st;
+        left -= part;
+      }
+    }
+  }
+  const Status st = _i2cWriteOnce(data, len);
+  if (st.ok()) {
+    _commandMayBeOpen = false;
+  } else if (st.code != Err::I2C_NACK_ADDR) {
+    _commandMayBeOpen = true;
+  }
+  return st;
+}
+
+Status SSD1315::_i2cWriteOnce(const uint8_t* data, size_t len) {
   if (!_config.i2cWrite) {
     return Error(Err::INVALID_CONFIG, "I2C write callback null");
   }
@@ -1068,7 +1105,9 @@ Status SSD1315::_sendInitStep(uint8_t step) {
       ((_config.prechargePhase2 & 0x0Fu) << 4) |
       (_config.prechargePhase1 & 0x0Fu));
   switch (step) {
-    case 0: return _sendCommand(cmd::DISPLAY_OFF);
+    case 0:
+      _commandMayBeOpen = true;  // Nobody knows what the panel got before.
+      return _sendCommand(cmd::DISPLAY_OFF);
     case 1: return _sendCommand2(cmd::SET_MEMORY_MODE, cmd::ADDR_MODE_HORIZONTAL);
     case 2: return _sendCommand(
         static_cast<uint8_t>(cmd::SET_START_LINE | (_config.startLine & 0x3Fu)));

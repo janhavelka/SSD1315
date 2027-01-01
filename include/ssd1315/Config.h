@@ -228,6 +228,11 @@ struct Config {
   /// @note Range [4..129]. Includes the one-byte command/data control prefix,
   ///       so the maximum data payload is maxWriteBytes - 1 bytes. Operations
   ///       that cannot fit must fail validation before invoking transport.
+  /// @note The first command of each initialization, and the next command after
+  ///       an error that is no address NACK, needs 7 bytes more: NOP bytes that
+  ///       fill up a command which came only in part. If both do not fit
+  ///       together, the NOP bytes go first in 1 to 3 callbacks of their own.
+  ///       These are in no transaction budget and no transactionCount.
   uint16_t maxWriteBytes = 65;
 
   // ========== Optional timing hooks ==========

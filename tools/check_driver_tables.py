@@ -142,7 +142,7 @@ def writing_calls(public: set[str], header_code: str) -> set[str]:
     for name, body in BODY_RE.findall(without_comments(read(SOURCE))) + INLINE_RE.findall(header_code):
         bodies[name] = bodies.get(name, "") + body
     writers = {name for name, body in bodies.items() if any(root in body for root in WRITE_ROOTS)}
-    if "_i2cWriteRaw" not in writers:
+    if "_i2cWriteOnce" not in writers:
         fail("the write callback was not found in the driver source")
     while True:
         more = {name for name, body in bodies.items()

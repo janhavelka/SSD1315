@@ -342,7 +342,8 @@ class SSD1315 {
    * @brief Start cooperative controller initialization, leaving the panel off.
    * @param options Nonzero request identity and optional absolute deadline.
    * @return Ok on admission; performs no I2C.
-   * @note Successful completion requires exactly 17 transport callbacks.
+   * @note Successful completion requires exactly 17 transport callbacks, with
+   *       Config::maxWriteBytes below 9 up to 3 more.
    * @note Initialization disables fade/blink, zoom, scrolling and all-pixels-on,
    *       and resets the scroll area to top row 0 and the configured height.
    *       Runtime fade/zoom/scroll-area settings are not replayed.
@@ -499,7 +500,8 @@ class SSD1315 {
    * @note One callback, then a wait of two frames without I2C, about 24 ms with the
    *       default timing. A deadline does not end this wait. After a cancel, or
    *       detach() and begin() with this object, the next flush or content scroll
-   *       waits for the rest of it.
+   *       waits for the rest of it. A new object, for example after a restart of
+   *       the host, does not know about a content scroll before it.
    * @note Needs the full framebuffer (UNSUPPORTED in page-buffer mode), a modeled
    *       panel that is ON (PANEL_NOT_READY), no active scroll (STATE_ERROR) and
    *       Config::maxWriteBytes >= 8. After the stop of a continuous scroll it
@@ -517,7 +519,8 @@ class SSD1315 {
    * @brief Advance the single active cooperative operation.
    * @param nowMs Current monotonic milliseconds used for deadline/delay checks.
    * @param maxTransactions Maximum transport callback invocations this call; 0
-   *        performs no I2C and only evaluates time/zero-I2C phases.
+   *        performs no I2C and only evaluates time/zero-I2C phases. See
+   *        Config::maxWriteBytes for the one exception of a small capacity.
    * @param byteBudget Maximum framebuffer payload bytes this call. A zero value
    *        uses Config::byteBudgetPerTick when transactions are permitted.
    * @return IN_PROGRESS while active, the stable terminal status on completion
@@ -1873,6 +1876,7 @@ class SSD1315 {
   Status _updateHealth(const Status& st);
   Status _checkDirectI2cAdmission() const;
   Status _i2cWriteRaw(const uint8_t* data, size_t len);
+  Status _i2cWriteOnce(const uint8_t* data, size_t len);
   Status _i2cWriteTracked(const uint8_t* data, size_t len);
   Status _probeRaw();
   void _markControlStateDirty(const Status& st);
@@ -1976,6 +1980,7 @@ class SSD1315 {
   uint32_t _compatRequestId = 0x80000000u;
   PanelPowerState _panelPowerState = PanelPowerState::UNKNOWN;
   uint32_t _transportTimeoutMs = 25;
+  bool _commandMayBeOpen = false;  ///< The panel may still wait for arguments.
 
   // Wait after a content scroll. detach() and begin() keep it, the panel does not know them.
   uint32_t _gddramRestMs = 0;  ///< 0: no wait.

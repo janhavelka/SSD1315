@@ -38,6 +38,17 @@ The driver sends every transaction as `START, address+W, one control byte
 (0x00 or 0x40), N bytes, STOP`. It never uses `0x80` or `0xC0` as a control
 byte. Both values can occur in the payload.
 
+The data sheet does not say what a Stop or a new Start does to a command that still lacks
+arguments. Some drivers send `0x81` and its value in two transfers and work, so the driver
+takes it that the controller keeps waiting. After an error that is no address NACK, and at
+each initialization, seven `0xE3` (NOP) come before the next command, in the same transfer.
+Seven is the longest list of arguments (`0x29`, `0x2A`). A command that was cut then runs
+with `0xE3` as its arguments: contrast 227, zoom on, charge pump off, fade out, or a wrong
+window, scroll, scroll area, size or clock, and after `0x2C` or `0x2D` one content scroll.
+The driver sends the window before each page, and says "unknown" after such an error of
+every other command until an initialization has sent all of it again. The hardware check is
+in section 6 of the [runbook](SSD1315_HIL_RUNBOOK.md).
+
 ### Acknowledge caveat
 
 - The controller ACKs after the address byte and after each control or data

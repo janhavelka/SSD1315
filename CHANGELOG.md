@@ -113,6 +113,11 @@ later removed. Use [README.md](README.md) for current contracts and
 
 ### Fixed
 
+- A command that came only in part, after a bus error, a timeout or a restart of the host,
+  could take the next command as its argument. `DISPLAY_OFF` was then lost and the driver
+  said OK. The next command after such an error and the first one of each initialization
+  now start with seven NOP bytes in the same transfer. With `maxWriteBytes` below 16 they
+  can need up to three callbacks of their own.
 - A time limit that has passed stays passed: a deadline looked valid again when
   the next poll came more than 24.8 days later. A clock that goes back by up to
   one minute no longer ends a wait or a limit at once, and does not give a transfer

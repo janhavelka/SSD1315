@@ -134,6 +134,18 @@ electrical settings and the temperature.
    `config.oscFrequency = 0` in `BoardConfig.h`, start `testpic` and `scrollh left 0 7 7`,
    and stop the time of ten turns. One turn is 256 frames and must take at most 5.6 s with
    the other settings as they are (2.8 s with code 8). Then run the plan `picture`.
+4. **A command that lacks its argument.** The data sheet does not say whether the chip waits
+   for the argument over a Stop:
+
+   ```text
+   testpic
+   cmd 81 confirm
+   cmd ae confirm
+   off
+   ```
+
+   If the picture stays after `cmd ae`, the chip took it as the contrast and keeps waiting. If
+   the panel goes dark, a Stop ends an open command. The driver is right in both cases.
 
 ## 7. Faults
 

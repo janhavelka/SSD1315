@@ -1,12 +1,14 @@
 // Tests against the data sheet: the constants as literal numbers, and the driver with a model of the panel. Part of test_basic.cpp.
 // "AP" is appendix IV of the SSD1315 data sheet Rev 1.1, "MODULE" the local module specification.
 
-/// A panel on its own bus. One transfer can fail before or after the panel has taken it.
+/// A panel on its own bus. One transfer can fail before or after the panel has taken it, or in the middle.
 struct PanelBus {
   FakePanel panel;
   uint32_t nowMs = 1000, calls = 0, transferMs = 0;
   uint32_t failAt = 0;      // number of the transfer, 0: none
   bool failsAfterEffect = false;
+  size_t cutAfter = 0;      // and then only so many bytes of it arrive, 0: all
+  size_t lastSize = 0;
   uint32_t lastTimeoutMs = 0;
   std::string commands;     // "AE 20 00 ..." of all commands, a data write is "40*<bytes>"
 };
@@ -17,7 +19,9 @@ SSD1315::TransportResult panelWrite(uint8_t address, const uint8_t* data, size_t
   const bool fails = ++bus.calls == bus.failAt;
   if (address != bus.panel.address || (fails && !bus.failsAfterEffect)) return SSD1315::TransportResult::NackAddress(-1);
   bus.panel.nowMs = bus.nowMs;
-  bus.panel.write(data, size);
+  bus.lastSize = size;
+  if (fails && bus.cutAfter != 0) size = std::min(size, bus.cutAfter);
+  bus.panel.write(data, size, size < bus.lastSize);
   char text[16];
   if (data[0] == 0x40) {
     std::snprintf(text, sizeof(text), "40*%u ", static_cast<unsigned>(size - 1));
@@ -55,6 +59,22 @@ void assertPicture(SSD1315::SSD1315& display, const PanelBus& bus) {
   for (uint8_t page = 0; page < display.totalPages(); ++page) {
     TEST_ASSERT_EQUAL_HEX8_ARRAY(display.getBuffer() + page * config.width, bus.panel.ram[page], config.width);
   }
+}
+/// Everything that the driver says about the panel is true, as far as it does not say "unknown".
+void assertKnown(const SSD1315::SSD1315& display, const PanelBus& bus) {
+  TEST_ASSERT_EQUAL_STRING("", bus.panel.forbidden.c_str());
+  const SSD1315::SettingsSnapshot s = display.getSettings();
+  const SSD1315::Config& c = display.getConfig();
+  const FakePanel& p = bus.panel;
+  if (s.initialized && !s.controlStateDirty) {
+    TEST_ASSERT_TRUE(p.inverse == s.invert && p.contrast == s.contrast && p.remap == s.flipX && p.scanDown == s.flipY && p.scrolls == s.scrollActive);
+    TEST_ASSERT_TRUE(p.zoom == s.zoom && p.fade == s.fade && p.top == s.verticalScrollTop && p.rows == s.verticalScrollRows && p.allOn == s.allPixelsOn);
+    TEST_ASSERT_TRUE(p.mode == 0 && p.startLine == c.startLine && p.mux == c.height - 1 && p.offset == c.displayOffset && p.comPins == s.comPins);
+    TEST_ASSERT_TRUE(p.clock == (c.oscFrequency << 4 | (c.clockDivide - 1)) && p.precharge == (c.prechargePhase2 << 4 | c.prechargePhase1));
+    TEST_ASSERT_TRUE(p.vcomh == s.vcomh && p.iref == s.iref && p.pump == s.chargePumpVoltage);
+    if (s.panelPowerState != SSD1315::PanelPowerState::UNKNOWN && !s.flushing) TEST_ASSERT_TRUE(p.isOn == (s.panelPowerState != SSD1315::PanelPowerState::OFF));
+  }
+  if (s.gddramSynchronized && !s.scrollActive) assertPicture(const_cast<SSD1315::SSD1315&>(display), bus);
 }
 void flushAll(SSD1315::SSD1315& display, PanelBus& bus) {
   TEST_ASSERT_TRUE(display.requestFlush().ok());
@@ -173,13 +193,13 @@ void test_every_setting_reaches_the_panel() {
   c.clearOnBegin = false;
   SSD1315::SSD1315 display;
   TEST_ASSERT_TRUE(display.begin(c).ok());
-  ASSERT_SENT(bus, "AE 20 00 40 A1 A8 1F C8 D3 07 DA 22 D5 92 D9 F4 DB 10 81 12 AD 30 8D 94 2E A4 23 00 A7 D6 00 A3 00 20");
+  ASSERT_SENT(bus, "E3 E3 E3 E3 E3 E3 E3 AE 20 00 40 A1 A8 1F C8 D3 07 DA 22 D5 92 D9 F4 DB 10 81 12 AD 30 8D 94 2E A4 23 00 A7 D6 00 A3 00 20");
   c.height = 64;
   c.pageBufferPages = 8;
   c.startLine = 63;
   c.chargePumpVoltage = SSD1315::ChargePumpVoltage::V9_0;
   TEST_ASSERT_TRUE(display.begin(c).ok());
-  ASSERT_SENT(bus, "AE 20 00 7F A1 A8 3F C8 D3 07 DA 22 D5 92 D9 F4 DB 10 81 12 AD 30 8D 95 2E A4 23 00 A7 D6 00 A3 00 40");
+  ASSERT_SENT(bus, "E3 E3 E3 E3 E3 E3 E3 AE 20 00 7F A1 A8 3F C8 D3 07 DA 22 D5 92 D9 F4 DB 10 81 12 AD 30 8D 95 2E A4 23 00 A7 D6 00 A3 00 40");
   TEST_ASSERT_EQUAL_STRING("", bus.panel.forbidden.c_str());
 }
 
@@ -1340,6 +1360,102 @@ void test_two_panels_do_not_touch_each_other() {
   TEST_ASSERT_TRUE(b.getSettings().totalSuccess > a.getSettings().totalSuccess);
 }
 
+// ---------------------------------------------------------------- a command that came only in part
+/// A bus error or a restart of the host can cut each transfer after each byte, and the panel may then wait for the rest over the Stop.
+/// The next command must not get lost in there: after its OK the panel is what the driver says, and off is off.
+void test_no_command_gets_lost_in_a_cut_one() {
+  using Call = SSD1315::Status (*)(SSD1315::SSD1315&, PanelBus&);
+  constexpr Call CUT[] = {
+      [](SSD1315::SSD1315& d, PanelBus&) { return d.setContrast(9); },
+      [](SSD1315::SSD1315& d, PanelBus&) { return d.setInvert(true); },
+      [](SSD1315::SSD1315& d, PanelBus&) { return d.setZoom(true); },
+      [](SSD1315::SSD1315& d, PanelBus&) { return d.setFadeMode(SSD1315::FadeMode::BLINK, 2); },
+      [](SSD1315::SSD1315& d, PanelBus&) { return d.setVerticalScrollArea(8, 16); },
+      [](SSD1315::SSD1315& d, PanelBus&) { return d.startHorizontalScroll(true, 0, 7); },
+      [](SSD1315::SSD1315& d, PanelBus&) { return d.startVerticalScroll(false, 0, 7, SSD1315::ScrollSpeed::FRAMES_5, 1); },
+      [](SSD1315::SSD1315& d, PanelBus&) { return d.scrollContent(true, 0, 7); },
+      [](SSD1315::SSD1315& d, PanelBus&) { return d.sendCommand2(0x81, 0xFF); },
+      [](SSD1315::SSD1315& d, PanelBus&) { return d.setSleep(true); },
+      [](SSD1315::SSD1315& d, PanelBus& bus) { return d.fillRect(3, 3, 9, 20, true), d.requestFlush(), d.waitFlush(bus.nowMs); },
+      [](SSD1315::SSD1315& d, PanelBus& bus) { return d.startShutdown(operationOptions(9)), d.pollOperation(bus.nowMs, 8); },
+      [](SSD1315::SSD1315& d, PanelBus& bus) { return d.begin(panelConfig(bus)); }};
+  constexpr Call NEXT[] = {
+      [](SSD1315::SSD1315& d, PanelBus&) { return d.recover(); },
+      [](SSD1315::SSD1315& d, PanelBus& bus) { return d.begin(d.isAttached() ? d.getConfig() : panelConfig(bus)); },
+      [](SSD1315::SSD1315& d, PanelBus& bus) { return d.fillRect(3, 3, 9, 20, true), d.requestFlush(), d.waitFlush(bus.nowMs); },
+      [](SSD1315::SSD1315& d, PanelBus&) { return d.setContrast(77); },
+      [](SSD1315::SSD1315& d, PanelBus& bus) {
+        const SSD1315::Status st = d.setSleep(true);
+        TEST_ASSERT_TRUE(!st.ok() || !bus.panel.isOn);
+        return st;
+      },
+      [](SSD1315::SSD1315& d, PanelBus& bus) {
+        const SSD1315::Status started = d.startShutdown(operationOptions(10)), st = started.ok() ? d.pollOperation(bus.nowMs, 8) : started;
+        TEST_ASSERT_TRUE(!st.ok() || (!bus.panel.isOn && bus.panel.pump == 0x10));
+        return st;
+      }};
+  uint32_t runs = 0, oks = 0;
+  for (const uint16_t capacity : {129, 12, 4}) {  // the seven NOP fit before all commands, before the short ones, or nowhere
+    for (const Call cut : CUT) {
+      for (const Call next : NEXT) {
+        bool isOver = false;
+        for (uint32_t transfer = 1; !isOver && transfer < 60; ++transfer) {
+          size_t size = 0;
+          for (size_t bytes = 1; bytes == 1 || bytes <= size; bytes += size > 10 ? 64 : 1) {
+            PanelBus bus;
+            SSD1315::SSD1315 before, after;
+            SSD1315::Config config = panelConfig(bus);
+            config.maxWriteBytes = capacity;
+            TEST_ASSERT_TRUE(before.begin(config).ok());
+            bus.failAt = bus.calls + transfer, bus.failsAfterEffect = true, bus.cutAfter = bytes;
+            const bool hasFailed = !cut(before, bus).ok();
+            isOver = bus.calls < bus.failAt;
+            if (isOver || !hasFailed) break;
+            size = bus.lastSize;
+            SSD1315::OperationResult result;
+            (void)before.takeOperationResult(result);
+            assertKnown(before, bus);
+            // The host forgets everything. Of a content scroll that ends only now, and of its wait, a new driver cannot know.
+            const bool isRestart = runs++ % 2 != 0 && cut != CUT[7];
+            SSD1315::SSD1315& display = isRestart ? after : before;
+            if (next(display, bus).ok()) ++oks;
+            assertKnown(display, bus);
+          }
+        }
+      }
+    }
+  }
+  TEST_ASSERT_TRUE(runs > 4000 && oks > 2000);
+}
+
+/// Where the NOP bytes need transfers of their own: a failed one is the result, and the command stays here.
+void test_nop_bytes_in_their_own_transfers() {
+  PanelBus bus;
+  SSD1315::SSD1315 display;
+  SSD1315::Config config = panelConfig(bus);
+  config.maxWriteBytes = 4;
+  TEST_ASSERT_TRUE(display.begin(config).ok());
+  for (uint32_t nop : {1, 2, 3}) {
+    TEST_ASSERT_TRUE(display.recover().ok());
+    (void)sent(bus);
+    bus.failAt = bus.calls + 1, bus.failsAfterEffect = true, bus.cutAfter = 2;
+    ASSERT_CODE(I2C_TIMEOUT, display.setContrast(9));
+    bus.failAt = bus.calls + nop, bus.failsAfterEffect = false;
+    ASSERT_CODE(I2C_NACK_ADDR, display.setContrast(8));
+    ASSERT_SENT(bus, nop == 1 ? "81" : nop == 2 ? "81 E3 E3 E3" : "81 E3 E3 E3 E3 E3 E3");
+  }
+  const uint32_t calls = bus.calls;
+  TEST_ASSERT_TRUE(display.setContrast(7).ok());
+  ASSERT_SENT(bus, "E3 E3 E3 E3 E3 E3 E3 81 07");
+  TEST_ASSERT_EQUAL_UINT32(calls + 4, bus.calls);
+  // Nothing in the normal way, and nothing after an address NACK: there the panel got no byte
+  TEST_ASSERT_TRUE(display.setContrast(6).ok());
+  bus.failAt = bus.calls + 1;
+  ASSERT_CODE(I2C_NACK_ADDR, display.setContrast(5));
+  TEST_ASSERT_TRUE(display.setContrast(4).ok());
+  ASSERT_SENT(bus, "81 06 81 04");
+}
+
 /// Random calls, each transfer can fail. The panel never sees what the data sheet forbids, every call ends, and when the driver says
 /// "synchronized", the panel holds the picture and the settings of the driver.
 void test_random_calls_and_faults_keep_the_model_true() {
@@ -1357,6 +1473,7 @@ void test_random_calls_and_faults_keep_the_model_true() {
       bus.transferMs = random(3);
       bus.failAt = random(12) == 0 ? bus.calls + 1 + random(40) : 0;
       bus.failsAfterEffect = random(2);
+      bus.cutAfter = random(9);
       const uint8_t page = static_cast<uint8_t>(random(8)), end = static_cast<uint8_t>(page + random(8u - page));
       const uint8_t column = static_cast<uint8_t>(random(width)), last = static_cast<uint8_t>(column + random(width - column));
       SSD1315::OperationOptions options = operationOptions(++request);
@@ -1401,19 +1518,9 @@ void test_random_calls_and_faults_keep_the_model_true() {
       }
       SSD1315::OperationResult result;
       (void)d.takeOperationResult(result);
-      TEST_ASSERT_EQUAL_STRING("", bus.panel.forbidden.c_str());
       TEST_ASSERT_TRUE(d.getFlushStatus().currentPage < 8);
-      const SSD1315::SettingsSnapshot s = d.getSettings();
-      if (!s.controlStateDirty && s.initialized) {
-        const FakePanel& p = bus.panel;
-        TEST_ASSERT_TRUE(p.inverse == s.invert && p.contrast == s.contrast && p.remap == s.flipX && p.scanDown == s.flipY && p.scrolls == s.scrollActive);
-        TEST_ASSERT_TRUE(p.zoom == s.zoom && p.fade == s.fade && p.top == s.verticalScrollTop && p.rows == s.verticalScrollRows && p.allOn == s.allPixelsOn);
-        if (s.panelPowerState != SSD1315::PanelPowerState::UNKNOWN && !s.flushing) TEST_ASSERT_TRUE(p.isOn == (s.panelPowerState != SSD1315::PanelPowerState::OFF));
-      }
-      if (s.gddramSynchronized && !s.scrollActive) {
-        assertPicture(d, bus);
-        ++synchronized;
-      }
+      assertKnown(d, bus);
+      if (d.getSettings().gddramSynchronized && !d.getSettings().scrollActive) ++synchronized;
       moved = bus.panel.contentScrolls;
       if (random(10) == 0) {  // a way back from everything
         bus.failAt = 0;
@@ -1429,6 +1536,8 @@ void test_random_calls_and_faults_keep_the_model_true() {
 }
 
 void runPanelTests() {
+  RUN_TEST(test_no_command_gets_lost_in_a_cut_one);
+  RUN_TEST(test_nop_bytes_in_their_own_transfers);
   RUN_TEST(test_constants_are_those_of_the_data_sheet);
   RUN_TEST(test_every_setting_reaches_the_panel);
   RUN_TEST(test_runtime_commands_as_literal_bytes_and_after_recover);

@@ -10,6 +10,7 @@
 #include <sstream>
 #include <string>
 #include <type_traits>
+#include <vector>
 
 #include "SSD1315.h"
 #include "../FakePanel.h"
@@ -21,6 +22,7 @@ struct FakeBus {
     uint8_t addr = 0;
     uint32_t timeoutMs = 0;
     size_t len = 0;
+    size_t nops = 0;  // that came in front of the command
     bool truncated = false;
     uint8_t data[132] = {};
   };
@@ -57,10 +59,20 @@ SSD1315::TransportResult fakeI2cWrite(uint8_t addr, const uint8_t* data, size_t 
   if (data == nullptr || len == 0) {
     return SSD1315::TransportResult::BusError(-100);
   }
+  // Seven NOP can come before a command, so that it is none of the arguments of a broken one.
+  const uint8_t closed[] = {0x00, 0xE3, 0xE3, 0xE3, 0xE3, 0xE3, 0xE3, 0xE3};
+  std::vector<uint8_t> bare;
+  if (len > sizeof(closed) && memcmp(data, closed, sizeof(closed)) == 0 && data[8] != 0xE3) {
+    bare.assign(data + 7, data + len);
+    bare[0] = 0x00;
+    data = bare.data();
+    len = bare.size();
+  }
   if (bus->transactionCount < FakeBus::MAX_TRANSACTIONS) {
     FakeBus::Transaction& tx = bus->transactions[bus->transactionCount++];
     tx.addr = addr;
     tx.timeoutMs = timeoutMs;
+    tx.nops = bare.empty() ? 0 : 7;
     tx.len = len;
     const size_t copyLen = len > FakeBus::MAX_TRANSACTION_BYTES
                                ? FakeBus::MAX_TRANSACTION_BYTES
@@ -242,13 +254,15 @@ SSD1315::OperationOptions operationOptions(uint32_t requestId) {
 void pollOperationUntilTerminal(SSD1315::SSD1315& display, FakeBus& bus,
                                 uint8_t maxTransactions = 1,
                                 uint16_t byteBudget = 128,
-                                uint32_t maxPolls = 4096) {
+                                uint32_t maxPolls = 4096,
+                                uint32_t nopWrites = 0) {
   for (uint32_t poll = 0; poll < maxPolls; ++poll) {
     const uint32_t writesBefore = bus.writeCalls;
     const size_t transactionsBefore = bus.transactionCount;
     const SSD1315::Status st = display.pollOperation(
         bus.nowMs, maxTransactions, byteBudget);
-    TEST_ASSERT_TRUE(bus.writeCalls - writesBefore <= maxTransactions);
+    TEST_ASSERT_TRUE(bus.writeCalls - writesBefore <=
+                     maxTransactions + (poll == 0 ? nopWrites : 0u));
     TEST_ASSERT_FALSE(bus.transactionOverflow);
     size_t payloadBytes = 0;
     for (size_t index = transactionsBefore; index < bus.transactionCount;
@@ -610,6 +624,9 @@ void test_begin_uses_ssd1315_golden_init_sequence() {
   const size_t initLens[] = {2, 3, 2, 2, 3, 2, 3, 3, 3, 3, 3, 3, 3, 4, 4, 4, 4};
   for (size_t i = 0; i < sizeof(initLens) / sizeof(initLens[0]); ++i) {
     assertTransactionBytes(bus.transactions[i], init[i], initLens[i]);
+  }
+  for (size_t i = 0; i < bus.transactionCount; ++i) {
+    TEST_ASSERT_EQUAL_UINT32(i == 0 ? 7 : 0, static_cast<uint32_t>(bus.transactions[i].nops));
   }
 
   const size_t memoryMode = requireCommandIndex(bus, SSD1315::cmd::SET_MEMORY_MODE);
@@ -5725,8 +5742,10 @@ void test_raw_overloads_tick_policy_helpers_and_minimum_capacity() {
   smallCfg.maxWriteBytes = 4;
   TEST_ASSERT_TRUE(small.attach(smallCfg).ok());
   TEST_ASSERT_TRUE(small.startResync(operationOptions(1)).ok());
-  pollOperationUntilTerminal(small, smallBus, 8, 128);
+  // The seven NOP of a start do not fit before its first command: three transfers more.
+  pollOperationUntilTerminal(small, smallBus, 8, 128, 4096, 3);
   takeSuccessfulOperation(small, result);
+  TEST_ASSERT_EQUAL_UINT32(378 + 3, smallBus.writeCalls);
   TEST_ASSERT_EQUAL_UINT32(1024, result.bytesCompleted);
   TEST_ASSERT_EQUAL_UINT16(344, result.dataChunkCount);
   TEST_ASSERT_EQUAL_UINT16(378, result.transactionCount);
@@ -5771,7 +5790,7 @@ void test_blocking_progress_is_not_a_stalled_clock() {
 
   SSD1315::SSD1315 display;
   TEST_ASSERT_TRUE(display.begin(cfg).ok());
-  TEST_ASSERT_EQUAL_UINT32(1058u, bus.writeCalls);
+  TEST_ASSERT_EQUAL_UINT32(1058u + 3u, bus.writeCalls);
   TEST_ASSERT_TRUE(bus.yieldCalls > 32u);
   TEST_ASSERT_FALSE(display.isDirty());
   TEST_ASSERT_FALSE(display.controlStateDirty());
@@ -5781,7 +5800,7 @@ void test_blocking_progress_is_not_a_stalled_clock() {
   TEST_ASSERT_EQUAL_UINT32(0u, display.totalFailures());
 
   TEST_ASSERT_TRUE(display.recover().ok());
-  TEST_ASSERT_EQUAL_UINT32(2116u, bus.writeCalls);
+  TEST_ASSERT_EQUAL_UINT32(2u * (1058u + 3u), bus.writeCalls);
   TEST_ASSERT_EQUAL_UINT32(2u, display.totalSuccess());
   TEST_ASSERT_EQUAL_UINT32(0u, display.totalFailures());
 
@@ -5796,7 +5815,7 @@ void test_blocking_progress_is_not_a_stalled_clock() {
   noClockCfg.maxWriteBytes = 4;
   SSD1315::SSD1315 noClockDisplay;
   TEST_ASSERT_TRUE(noClockDisplay.begin(noClockCfg).ok());
-  TEST_ASSERT_EQUAL_UINT32(1058u, noClockBus.writeCalls);
+  TEST_ASSERT_EQUAL_UINT32(1058u + 3u, noClockBus.writeCalls);
   TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(SSD1315::PanelPowerState::ON),
                           static_cast<uint8_t>(noClockDisplay.panelPowerState()));
 }
