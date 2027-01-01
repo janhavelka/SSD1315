@@ -42,6 +42,7 @@ if ($LASTEXITCODE -ne 0) { throw "Remote tag lookup failed" }
 if ($remoteTag) { throw "Remote tag $releaseTag already exists" }
 
 python scripts/generate_version.py check
+python -B tools/test_generate_version.py
 python -B tools/check_core_timing_guard.py
 python -B tools/check_driver_tables.py
 python -B tools/check_cli_contract.py
@@ -53,7 +54,7 @@ python -B tools/run_ssd1315_hil.py --dry-run
 foreach ($mode in 'smoke','functional','retention','benchmark','arduino-extended','soak','all') {
   python -B tools/run_ssd1315_hil.py --dry-run --mode $mode --soak-ops 10
 }
-.\scripts\pio.cmd test -e native
+.\scripts\pio.cmd test -e native -e native_console
 .\scripts\pio.cmd run -e esp32s3dev
 .\scripts\pio.cmd run -e esp32s2dev
 doxygen Doxyfile

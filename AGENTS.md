@@ -108,11 +108,15 @@ include/ssd1315/     - Public API headers ONLY (Doxygen documented)
   └── Version.h      - GENERATED; never edit by hand
 src/                 - Implementation (.cpp files)
 examples/
-  ├── 01_basic_bringup_cli/  - Arduino bring-up diagnostic CLI
-  ├── espidf_basic/          - Native ESP-IDF bring-up diagnostic CLI
-  └── common/                - Example-only helpers and adapters
-test/                - Host/native Unity suite (test/native/ is authoritative)
+  ├── 01_basic_bringup_cli/  - Diagnostic console on Arduino, only the main file
+  ├── espidf_basic/          - Diagnostic console on ESP-IDF, only the main file
+  └── common/                - Console and bus adapter for both frameworks
+      └── testkit/           - Copy of the shared console and bus, never edit it here
+test/test_driver/    - Native Unity suite of the driver
+test/test_console/   - The shipped console with a model of the panel
+test/testkit/        - Copy of the shared test helper, never edit it here
 tools/               - Static contract checkers and the HIL runner
+tools/testkit/       - Check of the copied parts, never edit it here
 scripts/             - Build-time helpers (generate_version.py, pio.cmd)
 docs/                - Procedures, datasheet extracts, and hardware evidence
 platformio.ini       - Build environments (uses build_src_filter)
@@ -132,11 +136,9 @@ AGENTS.md            - This file
 
 Framework-boundary rules:
 - Core/public headers and `src/` must remain framework-neutral. Do not include Arduino or ESP-IDF headers there unless the exception is documented in Doxygen and this file.
-- Arduino examples may use Arduino APIs.
-- ESP-IDF examples must be native IDF examples using `app_main`, `driver/i2c_master.h`, native GPIO/timer/task APIs, and fixed C buffers or `esp_console`/argtable.
-- ESP-IDF examples must not include Arduino CLI sources or use `ArduinoCompat`, `IdfArduinoCompat`, `Arduino.h`, `Wire.h`, `String`, `Serial`, `TwoWire`, or equivalent Arduino facades.
-- SSD1315 display examples may use display-specific drawing helpers, but bus/timer/GPIO glue in ESP-IDF examples must remain native IDF.
-- Keep command parity through repo-local command contracts/checkers, not by compiling Arduino sources into ESP-IDF examples.
+- The console is one source for both frameworks. Commands belong into `examples/common/Ssd1315Console.cpp`, one table row and one short function each.
+- Only the shared bus and port in `examples/common/testkit/` touch `Wire`, `driver/i2c_master.h` and the serial port.
+- The ESP-IDF example must be native IDF code: `app_main`, and no `Arduino.h`, `Wire.h`, `String`, `Serial`, `TwoWire`, `ArduinoCompat` or `IdfArduinoCompat` in it or in the shared sources.
 
 ---
 

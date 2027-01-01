@@ -1,0 +1,750 @@
+[I] library=SSD1315 lib_version=4.0.3
+[I] commit=0123456789abcdef0123456789abcdef01234567 clean=yes
+[I] framework=pc fw_version=1 target=host board=a1b2c3 start_writes=settings,picture
+[I] init: OK (0), detail=0, effect=changed, verified=no
+> version
+  library: SSD1315
+  lib_version: 4.0.3
+  commit: 0123456789abcdef0123456789abcdef01234567
+  clean: yes
+  framework: pc
+  fw_version: 1
+  target: host
+  board: a1b2c3
+  chip: SSD1315
+  start_writes: settings,picture
+[I] version: OK (0), detail=0, effect=none
+> help
+=== SSD1315 CLI Help ===
+[console]
+  help [group|command]             - [cached] List commands or explain one
+  version                          - [cached] Library, commit, framework, board
+  status                           - [cached] Last known state of driver and job
+  result                           - [cached] End of the last command that was not cached
+  cancel                           - [cached] Stop the running job
+  color <on|off>                   - [cached] Colour of the text for people
+[chip]
+  off                              - [setting] Empty picture and the settings of the start, works in every state
+  init                             - [setting] Start the driver at the address of addr, empty picture
+  init <pages:1..8>                - [setting] The same with so many pages in RAM, each command then draws a new picture
+  cfg                              - [cached] Settings and picture that the driver has sent
+  profile                          - [cached] Size, electrical settings and limits, see BoardConfig.h
+  health                           - [cached] Counters and last errors of the driver
+  recover                          - [setting] Send the settings and the picture again, zoom, fade, scroll and allon end
+  shutdown                         - [setting] Panel and charge pump off, then init
+  invalidate                       - [setting] Tell the driver that the panel lost its settings, then recover
+  cmd <data:hex 1..32> confirm     - [load] Raw command bytes, then recover
+[picture]
+  clear                            - [setting] Empty picture
+  fill                             - [setting] All pixels on, off after 10 s
+  pattern <checker|columns|rows> <size:1..64> - [setting] Every second field, column or row
+  testpic                          - [setting] Frame, TOP LEFT, disc below on the right, line below on the left
+  testpic <flipx|flipy|invert|dim|zoom|blink|wake|left|up|both|move|parts> - [setting] After off, with one change
+  text <text:text 60>              - [setting] Only this text, 21 characters in a line
+  textat <x:-128..255> <y:-64..127> <text:text 60> - [setting] Text into the picture
+  textw <text:text 60>             - [cached] Width of a text
+  char <x:-128..255> <y:-64..127> <code:0..255> <on|off> - [setting] One character
+  pixel <x:-128..255> <y:-64..127> - [cached] Is this pixel on in RAM?
+  pixel <x:-128..255> <y:-64..127> <on|off> - [setting] One pixel
+  line <x:-128..255> <y:-64..127> <x2:-128..255> <y2:-64..127> <on|off> - [setting] Line
+  hline <x:-128..255> <y:-64..127> <w:0..255> <on|off> - [setting] Horizontal line
+  vline <x:-128..255> <y:-64..127> <h:0..127> <on|off> - [setting] Vertical line
+  rect <x:-128..255> <y:-64..127> <w:0..255> <h:0..127> <on|off> - [setting] Frame
+  fillrect <x:-128..255> <y:-64..127> <w:0..255> <h:0..127> <on|off> - [setting] Box
+  circle <x:-128..255> <y:-64..127> <r:0..127> <on|off> - [setting] Circle
+  fillcircle <x:-128..255> <y:-64..127> <r:0..127> <on|off> - [setting] Disc
+  bitmap <x:-128..255> <y:-64..127> <w:1..64> <h:1..64> <data:hex 1..64> - [setting] Rows of pixels
+  buffer <page:0..7>               - [cached] Bytes of a page in RAM
+  flush                            - [setting] Send what is not sent yet
+  flush all                        - [setting] Send the whole picture
+  flushrect <x:-128..255> <y:-64..127> <w:0..255> <h:0..127> - [setting] Send this part
+[panel]
+  display <on|off>                 - [setting] Panel on or off, it keeps the picture
+  contrast <1..255>                - [setting] Brightness
+  invert <on|off>                  - [setting] Swap on and off, a dark picture is then off after 10 s
+  allon <on|off>                   - [setting] All pixels on without a change of the picture, off after 10 s
+  flipx <on|off>                   - [setting] Mirror left and right, sends the picture again
+  flipy <on|off>                   - [setting] Turn up and down
+  zoom <on|off>                    - [setting] Upper half at double height
+  fade off                         - [setting] No fading
+  fade <out|blink> <step:0..15>    - [setting] Fade out or blink, each step takes 8 frames more
+[motion]
+  scrollh <left|right> <from:0..7> <to:0..7> <speed:0..7> - [setting] Pages move, speed 0..7: 6 32 64 128 3 4 5 2 frames
+  scrollv <left|right> <from:0..7> <to:0..7> <speed:0..7> <rows:0..63> - [setting] Also up by rows
+  scroll <left|right|up> <from:0..7> <to:0..7> <speed:0..7> <rows:0..63> <x:0..127> <x2:0..127> - [setting] Any scroll
+  scroll stop                      - [setting] Stop, and send the picture again
+  scrollarea <top:0..63> <rows:1..64> - [setting] Fixed rows, and rows that go up
+  move <left|right> <from:0..7> <to:0..7> <x:0..127> <x2:0..127> - [setting] The picture moves by one column, once
+[bus]
+  scan                             - [read] Look for devices
+  probe                            - [read] Does the chip answer? It has no identity
+  probe <addr:0x08..0x77>          - [read] Does a device answer at this address?
+  addr                             - [cached] Selected address and the one in use
+  addr <0x3c|0x3d>                 - [cached] Select the address for init and own attach
+  busrecover confirm               - [bus] Free a stuck bus
+[owner]
+  own                              - [cached] State of the operations that own poll moves on
+  own attach                       - [setting] Bind the driver to the address of addr, no transfer
+  own init                         - [setting] Send all settings, the panel stays off
+  own flush                        - [setting] Send what is not sent yet
+  own wake                         - [setting] Panel on
+  own sleep                        - [setting] Panel off
+  own resync                       - [setting] Send settings and picture, then panel on
+  own shutdown                     - [setting] Panel and charge pump off
+  own scroll <left|up|both>        - [setting] Start a scroll of the whole picture
+  own move <left|right>            - [setting] The picture moves by one column, once
+  own poll <transfers:0..8>        - [setting] Move it on
+  own detach                       - [setting] Forget the panel, no transfer
+[tests]
+  stress <count:1..100000>         - [setting] Whole pictures, one row for 100, then an empty one
+  selftest                         - [setting] All kinds of calls, the counters of health start again
+[I] help: OK (0), detail=0, effect=none
+> help text
+Usage: text <text:text 60>
+  Effect: setting
+  Group: picture
+  Aliases: none
+  Text: Only this text, 21 characters in a line
+  Example: text Hello 123
+[I] help: OK (0), detail=0, effect=none
+> status
+  state: READY
+  panel: on
+  settings of the panel: known
+  picture sent: yes
+  bright: no
+  job: none
+[I] status: OK (0), detail=0, effect=none
+> cfg
+  panel: on
+  settings: known
+  contrast: 127
+  invert: off
+  flip_x: off
+  flip_y: off
+  all_on: off
+  zoom: off
+  fade: off
+  fade_step: 0
+  scroll: off
+  area_top: 0
+  area_rows: 64
+  pages in RAM: 8
+  pixels on in RAM: 0
+  check sum: 0xefb5af2e
+  picture sent: yes
+[I] cfg: OK (0), detail=0, effect=none
+> profile
+  width: 128
+  height: 64
+  offset: 0
+  start_line: 0
+  com_pins: 0x12
+  charge pump: 0x14
+  reference current: 0x10
+  VCOMH: 0x20
+  clock divider: 1
+  oscillator: 8
+  pre-charge 1: 2
+  pre-charge 2: 2
+  wait after on: 100 ms
+  limit of a transfer: 50 ms
+  limit of a picture: 1000 ms
+  offline after failures: 3
+[I] profile: OK (0), detail=0, effect=none
+> health
+  state: READY
+  online: yes
+  failures in a row: 0
+  total_failed: 0
+  total_ok: 1
+  last good call at: 1111 ms
+  last failed call at: 0 ms
+  last_error: OK
+  last_detail: 0
+  error after which the settings are unknown: OK
+  control_detail: 0
+[I] health: OK (0), detail=0, effect=none
+> clear
+[I] clear: OK (0), detail=0, effect=changed, verified=no
+> fill
+[I] fill: OK (0), detail=0, effect=changed, verified=no
+> testpic
+[I] testpic: OK (0), detail=0, effect=changed, verified=no
+> testpic parts
+[I] testpic: accepted, limit_ms=5000, cancel stops it
+[I] testpic: OK (0), detail=0, effect=changed, verified=no
+> testpic flipx
+[I] testpic: accepted, limit_ms=5000, cancel stops it
+[I] testpic: OK (0), detail=0, effect=changed, verified=no
+> buffer 0
+  0
+  ff0101011111f1111101e1111111e101f19191916101010101010101f1010101
+  32
+  0101f19191911101f191911111011111f1111101010101010101010101010101
+  64
+  0101010101010101010101010101010101010101010101010101010101010101
+  96
+  01010101010101010101010101010101010101010101010101010101010101ff
+[I] buffer: OK (0), detail=0, effect=none
+> pixel 127 63
+  pixel: on
+[I] pixel: OK (0), detail=0, effect=none
+> text Hello 123, two lines are one text
+[I] text: OK (0), detail=0, effect=changed, verified=no
+> textat 10 20 Hello
+[I] textat: OK (0), detail=0, effect=changed, verified=no
+> textw Hello
+  width: 30 px
+[I] textw: OK (0), detail=0, effect=none
+> char 0 40 65 on
+[I] char: OK (0), detail=0, effect=changed, verified=no
+> pixel 3 4
+  pixel: off
+[I] pixel: OK (0), detail=0, effect=none
+> pixel 3 4 on
+[I] pixel: OK (0), detail=0, effect=changed, verified=no
+> line 0 0 127 63 on
+[I] line: OK (0), detail=0, effect=changed, verified=no
+> hline 0 10 50 on
+[I] hline: OK (0), detail=0, effect=changed, verified=no
+> vline 10 0 50 on
+[I] vline: OK (0), detail=0, effect=changed, verified=no
+> rect 5 5 30 20 on
+[I] rect: OK (0), detail=0, effect=changed, verified=no
+> fillrect 5 5 30 20 on
+[I] fillrect: OK (0), detail=0, effect=changed, verified=no
+> circle 64 32 20 on
+[I] circle: OK (0), detail=0, effect=changed, verified=no
+> fillcircle 64 32 20 on
+[I] fillcircle: OK (0), detail=0, effect=changed, verified=no
+> bitmap 60 28 8 8 3c42a58199663c18
+[I] bitmap: OK (0), detail=0, effect=changed, verified=no
+> bitmap 60 28 8 8 3c42
+[E] bitmap: BUFFER_TOO_SMALL (21), detail=0, effect=none, bitmap buffer too small
+> pattern checker 8
+[I] pattern: OK (0), detail=0, effect=changed, verified=no
+> flush
+  sent: 0 bytes
+  transfers: 0
+[I] flush: OK (0), detail=0, effect=none
+> flush all
+  sent: 1024 bytes
+  transfers: 24
+[I] flush all: OK (0), detail=0, effect=changed, verified=no
+> flushrect 0 0 64 8
+  sent: 64 bytes
+  transfers: 3
+[I] flushrect: OK (0), detail=0, effect=changed, verified=no
+> contrast 200
+[I] contrast: OK (0), detail=0, effect=changed, verified=no
+> contrast 0
+[E] contrast: BAD_ARGUMENT (-), detail=1, effect=none, usage: contrast <1..255>
+> invert on
+[I] invert: OK (0), detail=0, effect=changed, verified=no
+> invert off
+[I] invert: OK (0), detail=0, effect=changed, verified=no
+> flipx on
+[I] flipx: OK (0), detail=0, effect=changed, verified=no
+> flipy on
+[I] flipy: OK (0), detail=0, effect=changed, verified=no
+> zoom on
+[I] zoom: OK (0), detail=0, effect=changed, verified=no
+> zoom off
+[I] zoom: OK (0), detail=0, effect=changed, verified=no
+> fade out 4
+[I] fade: OK (0), detail=0, effect=changed, verified=no
+> fade blink 2
+[I] fade: OK (0), detail=0, effect=changed, verified=no
+> fade off
+[I] fade: OK (0), detail=0, effect=changed, verified=no
+> display off
+[I] display: OK (0), detail=0, effect=changed, verified=no
+> cfg
+  panel: off
+  settings: known
+  contrast: 200
+  invert: off
+  flip_x: on
+  flip_y: on
+  all_on: off
+  zoom: off
+  fade: off
+  fade_step: 0
+  scroll: off
+  area_top: 0
+  area_rows: 64
+  pages in RAM: 8
+  pixels on in RAM: 4096
+  check sum: 0x79926963
+  picture sent: yes
+[I] cfg: OK (0), detail=0, effect=none
+> display on
+[I] display: accepted, limit_ms=5000, cancel stops it
+[I] display: OK (0), detail=0, effect=changed, verified=no
+> allon on
+[I] allon: OK (0), detail=0, effect=changed, verified=no
+> status
+  state: READY
+  panel: on
+  settings of the panel: known
+  picture sent: yes
+  bright: yes
+  goes out in: 9979 ms
+  job: none
+[I] status: OK (0), detail=0, effect=none
+> allon off
+[I] allon: OK (0), detail=0, effect=changed, verified=no
+> recover
+[I] recover: accepted, limit_ms=5000, cancel stops it
+[I] recover: OK (0), detail=0, effect=changed, verified=no
+> cfg
+  panel: on
+  settings: known
+  contrast: 200
+  invert: off
+  flip_x: on
+  flip_y: on
+  all_on: off
+  zoom: off
+  fade: off
+  fade_step: 0
+  scroll: off
+  area_top: 0
+  area_rows: 64
+  pages in RAM: 8
+  pixels on in RAM: 4096
+  check sum: 0x79926963
+  picture sent: yes
+[I] cfg: OK (0), detail=0, effect=none
+> scrollh left 0 7 7
+[I] scrollh: OK (0), detail=0, effect=changed, verified=no
+> pixel 3 4 on
+[E] pixel: STATE_ERROR (5), detail=0, effect=none, Use scroll stop first
+> move left 0 7 0 127
+[E] move: STATE_ERROR (5), detail=0, effect=none, scroll active; stop scroll first
+> scroll stop
+[I] scroll stop: OK (0), detail=0, effect=changed, verified=no
+> scrollarea 0 32
+[I] scrollarea: OK (0), detail=0, effect=changed, verified=no
+> scrollv right 0 7 0 1
+[I] scrollv: OK (0), detail=0, effect=changed, verified=no
+> scroll stop
+[I] scroll stop: OK (0), detail=0, effect=changed, verified=no
+> scrollarea 0 64
+[I] scrollarea: OK (0), detail=0, effect=changed, verified=no
+> scroll up 0 7 7 1 0 127
+[I] scroll: OK (0), detail=0, effect=changed, verified=no
+> scroll stop
+[I] scroll stop: OK (0), detail=0, effect=changed, verified=no
+> move left 0 7 0 127
+[I] move: OK (0), detail=0, effect=changed, verified=no
+> move right 5 2 0 127
+[E] move: INVALID_CONFIG (1), detail=0, effect=none, invalid page range
+> scan
+[I] scan: accepted, limit_ms=60000, cancel stops it
+  0x3c
+[I] scan: OK (0), detail=0, effect=none, found=1
+> probe
+  answers at: 0x3c
+  identity: none
+[I] probe: OK (0), detail=0, effect=none
+> probe 0x3c
+  answers at: 0x3c
+  identity: none
+[I] probe: OK (0), detail=0, effect=none
+> probe 0x50
+[E] probe: I2C_NACK_ADDR (-), detail=-1, effect=none, Nobody answers
+> addr
+  selected: 0x3c
+  used: 0x3c
+[I] addr: OK (0), detail=0, effect=none
+> addr 0x3d
+  selected: 0x3d
+  used: 0x3c
+[I] addr: OK (0), detail=0, effect=none
+> init
+[E] init: I2C_BUS_ERROR (14), detail=-1, effect=unknown, verified=no, BUS_ERROR
+> status
+  state: UNINIT
+  panel: unknown
+  settings of the panel: unknown
+  picture sent: no
+  bright: no
+  job: none
+[I] status: OK (0), detail=0, effect=none
+> addr 0x3c
+  selected: 0x3c
+  used: 0x3d
+[I] addr: OK (0), detail=0, effect=none
+> init
+[I] init: accepted, limit_ms=5000, cancel stops it
+[I] init: OK (0), detail=0, effect=changed, verified=no
+> busrecover
+[W] would change: clocks go out that end the transfer of any device
+[W] type: busrecover confirm
+[E] busrecover: CONFIRM_MISSING (-), detail=0, effect=none, nothing was sent
+> busrecover confirm
+[I] busrecover: OK (0), detail=0, effect=changed, verified=no
+> cmd e3
+[W] would change: the panel gets the bytes without a check. What it shows then stays until off
+[W] type: cmd e3 confirm
+[E] cmd: CONFIRM_MISSING (-), detail=0, effect=none, nothing was sent
+> cmd e3 confirm
+[I] cmd: OK (0), detail=0, effect=changed, verified=no
+> status
+  state: READY
+  panel: unknown
+  settings of the panel: unknown
+  picture sent: no
+  bright: no
+  job: none
+[I] status: OK (0), detail=0, effect=none
+> pixel 3 4 on
+[E] pixel: CONTROL_STATE_UNKNOWN (9), detail=0, effect=none, panel state unknown; resync required
+> recover
+[I] recover: accepted, limit_ms=5000, cancel stops it
+[I] recover: OK (0), detail=0, effect=changed, verified=no
+> invalidate
+[I] invalidate: OK (0), detail=0, effect=none
+> off
+[I] off: accepted, limit_ms=5000, cancel stops it
+[I] off: OK (0), detail=0, effect=changed, verified=no
+> own
+  attached: yes
+  initialized: yes
+  operation: none
+  operation_state: idle
+  step: idle
+  effect on the panel: none
+  panel: unknown
+  page: 0
+  column: 0
+  transfers: 0
+  bytes: 0
+  chunks: 0
+[I] own: OK (0), detail=0, effect=none
+> own sleep
+[I] own sleep: accepted, limit_ms=600000, cancel stops it
+>> own poll 1
+  operation: sleep
+  operation_state: succeeded
+  step: complete
+  effect on the panel: confirmed
+  panel: off
+  page: 0
+  column: 0
+  transfers: 1
+  bytes: 0
+  chunks: 0
+[I] own poll: OK (0), detail=0, effect=changed, verified=no
+> 
+  operation: sleep
+  operation_state: succeeded
+  step: complete
+  effect on the panel: confirmed
+  panel: off
+  page: 0
+  column: 0
+  transfers: 1
+  bytes: 0
+  chunks: 0
+[I] own sleep: OK (0), detail=0, effect=changed, verified=no
+> own wake
+[I] own wake: accepted, limit_ms=600000, cancel stops it
+>> own poll 1
+  operation: wake
+  operation_state: active
+  step: display-on-delay
+  effect on the panel: partial
+  panel: starting
+  page: 0
+  column: 0
+  transfers: 1
+  bytes: 0
+  chunks: 0
+[I] own poll: OK (0), detail=0, effect=changed, verified=no
+> >> own
+  attached: yes
+  initialized: yes
+  operation: wake
+  operation_state: active
+  step: display-on-delay
+  effect on the panel: partial
+  panel: starting
+  page: 0
+  column: 0
+  transfers: 1
+  bytes: 0
+  chunks: 0
+[I] own: OK (0), detail=0, effect=none
+> >> cancel
+[I] cancel: OK (0), detail=0, effect=none, stopped=own wake
+> 
+  operation: wake
+  operation_state: cancelled
+  step: complete
+  effect on the panel: partial
+  panel: unknown
+  page: 0
+  column: 0
+  transfers: 1
+  bytes: 0
+  chunks: 0
+[E] own wake: CANCELLED (-), detail=0, effect=changed, verified=no, stopped by cancel
+> own resync
+[I] own resync: accepted, limit_ms=600000, cancel stops it
+>> own poll 8
+  operation: resync
+  operation_state: active
+  step: initialize-command
+  effect on the panel: partial
+  panel: off
+  page: 0
+  column: 0
+  transfers: 8
+  bytes: 0
+  chunks: 0
+[I] own poll: OK (0), detail=0, effect=changed, verified=no
+> >> cancel
+[I] cancel: OK (0), detail=0, effect=none, stopped=own resync
+> 
+  operation: resync
+  operation_state: cancelled
+  step: complete
+  effect on the panel: partial
+  panel: unknown
+  page: 0
+  column: 0
+  transfers: 8
+  bytes: 0
+  chunks: 0
+[E] own resync: CANCELLED (-), detail=0, effect=changed, verified=no, stopped by cancel
+> display on
+[E] display: CONTROL_STATE_UNKNOWN (9), detail=0, effect=none, panel state unknown; resync required
+> recover
+[I] recover: accepted, limit_ms=5000, cancel stops it
+[I] recover: OK (0), detail=0, effect=changed, verified=no
+> own scroll left
+[I] own scroll: accepted, limit_ms=600000, cancel stops it
+>> own poll 8
+  operation: horizontal-scroll
+  operation_state: succeeded
+  step: complete
+  effect on the panel: confirmed
+  panel: on
+  page: 0
+  column: 0
+  transfers: 3
+  bytes: 0
+  chunks: 0
+[I] own poll: OK (0), detail=0, effect=changed, verified=no
+> 
+  operation: horizontal-scroll
+  operation_state: succeeded
+  step: complete
+  effect on the panel: confirmed
+  panel: on
+  page: 0
+  column: 0
+  transfers: 3
+  bytes: 0
+  chunks: 0
+[I] own scroll: OK (0), detail=0, effect=changed, verified=no
+> scroll stop
+[I] scroll stop: OK (0), detail=0, effect=changed, verified=no
+> own move left
+[I] own move: accepted, limit_ms=600000, cancel stops it
+>> cancel
+[I] cancel: OK (0), detail=0, effect=none, stopped=own move
+> 
+  operation: content-scroll
+  operation_state: cancelled
+  step: complete
+  effect on the panel: none
+  panel: on
+  page: 0
+  column: 0
+  transfers: 0
+  bytes: 0
+  chunks: 0
+[E] own move: CANCELLED (-), detail=0, effect=none, stopped by cancel
+> own flush
+[I] own flush: accepted, limit_ms=600000, cancel stops it
+>> own poll 0
+  operation: flush
+  operation_state: succeeded
+  step: complete
+  effect on the panel: confirmed
+  panel: on
+  page: 7
+  column: 128
+  transfers: 0
+  bytes: 0
+  chunks: 0
+[I] own poll: OK (0), detail=0, effect=none
+> 
+  operation: flush
+  operation_state: succeeded
+  step: complete
+  effect on the panel: confirmed
+  panel: on
+  page: 7
+  column: 128
+  transfers: 0
+  bytes: 0
+  chunks: 0
+[I] own flush: OK (0), detail=0, effect=none
+> own shutdown
+[I] own shutdown: accepted, limit_ms=600000, cancel stops it
+>> own poll 2
+  operation: shutdown
+  operation_state: succeeded
+  step: complete
+  effect on the panel: confirmed
+  panel: off
+  page: 0
+  column: 0
+  transfers: 2
+  bytes: 0
+  chunks: 0
+[I] own poll: OK (0), detail=0, effect=changed, verified=no
+> 
+  operation: shutdown
+  operation_state: succeeded
+  step: complete
+  effect on the panel: confirmed
+  panel: off
+  page: 0
+  column: 0
+  transfers: 2
+  bytes: 0
+  chunks: 0
+[I] own shutdown: OK (0), detail=0, effect=changed, verified=no
+> own detach
+[I] own detach: OK (0), detail=0, effect=none
+> probe
+[E] probe: NOT_INITIALIZED (4), detail=0, effect=none, driver not attached
+> own attach
+[I] own attach: OK (0), detail=0, effect=none
+> own init
+[I] own init: accepted, limit_ms=600000, cancel stops it
+>> own poll 8
+  operation: initialize
+  operation_state: active
+  step: initialize-command
+  effect on the panel: partial
+  panel: off
+  page: 0
+  column: 0
+  transfers: 8
+  bytes: 0
+  chunks: 0
+[I] own poll: OK (0), detail=0, effect=changed, verified=no
+> >> own poll 8
+  operation: initialize
+  operation_state: active
+  step: initialize-command
+  effect on the panel: partial
+  panel: off
+  page: 0
+  column: 0
+  transfers: 16
+  bytes: 0
+  chunks: 0
+[I] own poll: OK (0), detail=0, effect=changed, verified=no
+> >> own poll 8
+  operation: initialize
+  operation_state: succeeded
+  step: complete
+  effect on the panel: confirmed
+  panel: off
+  page: 0
+  column: 0
+  transfers: 17
+  bytes: 0
+  chunks: 0
+[I] own poll: OK (0), detail=0, effect=changed, verified=no
+> 
+  operation: initialize
+  operation_state: succeeded
+  step: complete
+  effect on the panel: confirmed
+  panel: off
+  page: 0
+  column: 0
+  transfers: 17
+  bytes: 0
+  chunks: 0
+[I] own init: OK (0), detail=0, effect=changed, verified=no
+> own poll 1
+[E] own poll: NO_JOB (-), detail=0, effect=none, no job waits for a step
+> init 1
+[I] init: accepted, limit_ms=5000, cancel stops it
+[I] init: OK (0), detail=0, effect=changed, verified=no
+> testpic
+[I] testpic: OK (0), detail=0, effect=changed, verified=no
+> buffer 7
+[E] buffer: INVALID_CONFIG (1), detail=0, effect=none, This page is not in RAM
+> flush all
+[E] flush all: UNSUPPORTED (17), detail=0, effect=none, Only with the whole picture in RAM, use init
+> init
+[I] init: accepted, limit_ms=5000, cancel stops it
+[I] init: OK (0), detail=0, effect=changed, verified=no
+> stress 200
+[I] stress: accepted, limit_ms=105000, cancel stops it
+>> status
+  state: READY
+  panel: on
+  settings of the panel: known
+  picture sent: no
+  bright: no
+  job: stress
+[I] status: OK (0), detail=0, effect=none
+> >> cancel
+[I] cancel: OK (0), detail=0, effect=none, stopped=stress
+> 
+  1: 23 to 23 ms, failed 0 of 3
+[E] stress: CANCELLED (-), detail=0, effect=changed, verified=no, ok=3, failed=0, stopped by cancel
+> selftest
+[I] selftest: accepted, limit_ms=20000, cancel stops it
+  storage
+  probe
+  drawing
+  flush
+  power
+  settings
+  scroll
+  page_buffer
+  The old settings and the old picture were sent again. The chip cannot be read, so look at the panel.
+[I] selftest: OK (0), detail=0, effect=changed, restored=no
+> selftest
+[I] selftest: accepted, limit_ms=20000, cancel stops it
+>> cancel
+[I] cancel: OK (0), detail=0, effect=none, stopped=selftest
+> 
+  The old settings and the old picture were sent again. The chip cannot be read, so look at the panel.
+[E] selftest: CANCELLED (-), detail=0, effect=changed, restored=no, stopped by cancel
+> result
+  for: 0
+  name: selftest
+  code: CANCELLED
+  detail: 0
+  effect: changed
+  rows: 0
+  restored: no
+[I] result: OK (0), detail=0, effect=none
+> color off
+[I] color: OK (0), detail=0, effect=none
+> shutdown
+[I] shutdown: OK (0), detail=0, effect=changed, verified=no
+> display on
+[E] display: NOT_INITIALIZED (4), detail=0, effect=none, not initialized
+> off
+[I] off: accepted, limit_ms=5000, cancel stops it
+[I] off: OK (0), detail=0, effect=changed, verified=no
+> cancel
+[I] cancel: OK (0), detail=0, effect=none, stopped=none
+> flash
+[E] flash: UNKNOWN_COMMAND (-), detail=0, effect=none, type help
+> 

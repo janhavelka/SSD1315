@@ -8,6 +8,7 @@
 3. Every chip function of the data sheet has its README row, and each row names
    existing calls or says why there is none.
 4. Every declared public call has a definition.
+5. The console of the examples uses every public call, or one that does the same.
 
 The check then breaks its own input in memory. Each fault must be found.
 """
@@ -22,7 +23,7 @@ HEADER = "include/ssd1315/SSD1315.h"
 SOURCE = "src/SSD1315.cpp"
 COMMANDS = "include/ssd1315/CommandTable.h"
 CONFIG = "include/ssd1315/Config.h"
-TEST = "test/native/test_panel.cpp"
+TEST = "test/test_driver/test_panel.h"
 # Enumerations whose values go to the chip.
 CHIP_ENUMS = ("ScrollSpeed", "FadeMode", "ComPinsConfig", "ChargePumpVoltage", "VcomhLevel",
               "IrefSelection")
@@ -41,6 +42,13 @@ DEFINITION_RE = re.compile(
     re.MULTILINE,
 )
 # The one write callback, and the two places that decide what a later poll writes.
+CONSOLE = "examples/common/Ssd1315Console.cpp"
+# Second names of a call, and the call that the console uses.
+SAME_CALLS = {
+    "Ok": "clearLastError",  # only used inside of it
+    "pageBufferYOffset": "currentPageIndex",
+    "state": "driverState",
+}
 WRITE_ROOTS = ("_config.i2cWrite(", "_startOperation(", "_requestFlushInternal(")
 
 # Appendix IV of the SSD1315 data sheet Rev 1.1, read independently of the README:
@@ -184,11 +192,19 @@ def check_definitions(header_code: str) -> int:
     return sum(declared.values())
 
 
+def check_console(public: set[str]) -> int:
+    used = re.findall(r"\boled\(\)\.(\w+)\(|\bd\.(\w+)\(|ssd::SSD1315::(\w+)\b", without_comments(read(CONSOLE)))
+    names = {name for found in used for name in found if name} & public
+    compare("public calls in the console", public, names | {
+        name for name, same in SAME_CALLS.items() if same in names})
+    return len(public)
+
+
 def check_all() -> str:
     public, header_code = public_calls()
     return (f"{check_constants()} constants, {check_writers(public, header_code)} writing calls, "
             f"{check_chip_functions(public)} chip functions, "
-            f"{check_definitions(header_code)} definitions")
+            f"{check_definitions(header_code)} definitions, {check_console(public)} calls in the console")
 
 
 def must_find(path: str, old: str, new: str, message: str) -> None:
@@ -223,6 +239,7 @@ def main() -> int:
         must_find("README.md", r"^\| RES# .*\n", "| RES# | Reset | the board |\n", "nor a reason")
         must_find(SOURCE, r"^void SSD1315::setUserPageCount\(", "void SSD1315::other(",
                   "definition: ['setUserPageCount']")
+        must_find(CONSOLE, r"oled\(\)\.invalidatePanelState\(", "other(", "missing ['invalidatePanelState']")
     except CheckFailed as error:
         print(f"Driver table check FAILED: {error}")
         return 1

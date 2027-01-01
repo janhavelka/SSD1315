@@ -533,7 +533,7 @@ separate columns on a page also transfer the bytes between them.
 Changing `setFlipX()` sends the remap command and marks the framebuffer dirty;
 it does not start a transfer. Explicitly flush the full buffer, or restart and
 flush every page window, to display the mirrored image and permit wake. The
-diagnostic CLI `flipx` commands perform the bounded flush and report its result.
+command `flipx` of the example console sends the buffer again.
 
 ## Hardware Scrolling
 
@@ -940,34 +940,107 @@ if (recoveryDue && !admitted &&
 
 | Example | Description |
 |---------|-------------|
-| [01_basic_bringup_cli](examples/01_basic_bringup_cli/) | Arduino bring-up diagnostic CLI with stress and feature commands |
-| [espidf_basic](examples/espidf_basic/) | Native ESP-IDF bring-up diagnostic CLI with fixed buffers and `i2c_master` transport |
+| [01_basic_bringup_cli](examples/01_basic_bringup_cli/) | The diagnostic console on Arduino |
+| [espidf_basic](examples/espidf_basic/) | The same console on ESP-IDF |
 
-The unified `01_basic_bringup_cli` example includes:
-- common bringup commands (`help`, `version`, `telemetry`, `scan`, `probe`, `recover`, `drv`, `read`, `cfg/settings`, `verbose`, `stress`)
-- feature controls (`contrast`, `invert`, `flipx`, `flipy`, `display off/on`, `sleep`, `allon`, `zoom`, `fade`, scroll commands)
-- graphics commands (`text`, `pattern`, `line`, `rect`, `fillrect`, `circle`, `fillcircle`, `flush`, `flushrect`)
-- validation helpers (`stress_mix`, compact runner-owned `soakstep`,
-  `selftest`/`featuretest`, `flushstress`, `burst`, `monitor`)
+`examples/README.md` says how to start them. The console is a
+diagnostic tool, not a template for a shared bus: it owns the bus and waits inside
+of its commands. Production firmware binds the driver to its own bus owner and uses
+the cooperative operations.
 
-These examples are diagnostic/bring-up applications, not production shared-bus
-templates. Their local adapters may own a bus/mutex and run blocking CLI
-commands for test convenience. Production firmware should bind the driver to
-its existing sole bus owner and use the cooperative operation API.
+### Console commands
 
-The Arduino example's `initWire()` is startup-only, before Wire owns the pins.
-It uses open-drain bus-clear pulses and bounded SCL waits, and fails if either
-line remains LOW. Runtime recovery must first detach the existing bus owner;
-the CLI's display `reset`/`recover` commands do not call this startup helper.
+The console reaches every call of the driver. Commands of the classes `load` and
+`bus` run only with the last word `confirm`. A program can send the same commands as
+requests with a checksum. The native test compares this list with the console.
 
-The ESP-IDF example intentionally does not compile the Arduino CLI source. It
-implements the main display bring-up, diagnostics, graphics, flush, scroll,
-and stress paths natively. Both CLIs support the HIL runbook's functional
-commands, including `pattern checker`,
-`scrollh right 0 7`, `scrollv left 0 7 1`, and `scroll stop`. Full hardware
-validation still requires an operator to observe the display and record the
-target results. Use `tools/run_ssd1315_hil.py` and
-`docs/SSD1315_HIL_RUNBOOK.md` for repeatable HIL device-test logging.
+<!-- commands -->
+```text
+[console]
+  help [group|command]             - [cached] List commands or explain one
+  version                          - [cached] Library, commit, framework, board
+  status                           - [cached] Last known state of driver and job
+  result                           - [cached] End of the last command that was not cached
+  cancel                           - [cached] Stop the running job
+  color <on|off>                   - [cached] Colour of the text for people
+[chip]
+  off                              - [setting] Empty picture and the settings of the start, works in every state
+  init                             - [setting] Start the driver at the address of addr, empty picture
+  init <pages:1..8>                - [setting] The same with so many pages in RAM, each command then draws a new picture
+  cfg                              - [cached] Settings and picture that the driver has sent
+  profile                          - [cached] Size, electrical settings and limits, see BoardConfig.h
+  health                           - [cached] Counters and last errors of the driver
+  recover                          - [setting] Send the settings and the picture again, zoom, fade, scroll and allon end
+  shutdown                         - [setting] Panel and charge pump off, then init
+  invalidate                       - [setting] Tell the driver that the panel lost its settings, then recover
+  cmd <data:hex 1..32> confirm     - [load] Raw command bytes, then recover
+[picture]
+  clear                            - [setting] Empty picture
+  fill                             - [setting] All pixels on, off after 10 s
+  pattern <checker|columns|rows> <size:1..64> - [setting] Every second field, column or row
+  testpic                          - [setting] Frame, TOP LEFT, disc below on the right, line below on the left
+  testpic <flipx|flipy|invert|dim|zoom|blink|wake|left|up|both|move|parts> - [setting] After off, with one change
+  text <text:text 60>              - [setting] Only this text, 21 characters in a line
+  textat <x:-128..255> <y:-64..127> <text:text 60> - [setting] Text into the picture
+  textw <text:text 60>             - [cached] Width of a text
+  char <x:-128..255> <y:-64..127> <code:0..255> <on|off> - [setting] One character
+  pixel <x:-128..255> <y:-64..127> - [cached] Is this pixel on in RAM?
+  pixel <x:-128..255> <y:-64..127> <on|off> - [setting] One pixel
+  line <x:-128..255> <y:-64..127> <x2:-128..255> <y2:-64..127> <on|off> - [setting] Line
+  hline <x:-128..255> <y:-64..127> <w:0..255> <on|off> - [setting] Horizontal line
+  vline <x:-128..255> <y:-64..127> <h:0..127> <on|off> - [setting] Vertical line
+  rect <x:-128..255> <y:-64..127> <w:0..255> <h:0..127> <on|off> - [setting] Frame
+  fillrect <x:-128..255> <y:-64..127> <w:0..255> <h:0..127> <on|off> - [setting] Box
+  circle <x:-128..255> <y:-64..127> <r:0..127> <on|off> - [setting] Circle
+  fillcircle <x:-128..255> <y:-64..127> <r:0..127> <on|off> - [setting] Disc
+  bitmap <x:-128..255> <y:-64..127> <w:1..64> <h:1..64> <data:hex 1..64> - [setting] Rows of pixels
+  buffer <page:0..7>               - [cached] Bytes of a page in RAM
+  flush                            - [setting] Send what is not sent yet
+  flush all                        - [setting] Send the whole picture
+  flushrect <x:-128..255> <y:-64..127> <w:0..255> <h:0..127> - [setting] Send this part
+[panel]
+  display <on|off>                 - [setting] Panel on or off, it keeps the picture
+  contrast <1..255>                - [setting] Brightness
+  invert <on|off>                  - [setting] Swap on and off, a dark picture is then off after 10 s
+  allon <on|off>                   - [setting] All pixels on without a change of the picture, off after 10 s
+  flipx <on|off>                   - [setting] Mirror left and right, sends the picture again
+  flipy <on|off>                   - [setting] Turn up and down
+  zoom <on|off>                    - [setting] Upper half at double height
+  fade off                         - [setting] No fading
+  fade <out|blink> <step:0..15>    - [setting] Fade out or blink, each step takes 8 frames more
+[motion]
+  scrollh <left|right> <from:0..7> <to:0..7> <speed:0..7> - [setting] Pages move, speed 0..7: 6 32 64 128 3 4 5 2 frames
+  scrollv <left|right> <from:0..7> <to:0..7> <speed:0..7> <rows:0..63> - [setting] Also up by rows
+  scroll <left|right|up> <from:0..7> <to:0..7> <speed:0..7> <rows:0..63> <x:0..127> <x2:0..127> - [setting] Any scroll
+  scroll stop                      - [setting] Stop, and send the picture again
+  scrollarea <top:0..63> <rows:1..64> - [setting] Fixed rows, and rows that go up
+  move <left|right> <from:0..7> <to:0..7> <x:0..127> <x2:0..127> - [setting] The picture moves by one column, once
+[bus]
+  scan                             - [read] Look for devices
+  probe                            - [read] Does the chip answer? It has no identity
+  probe <addr:0x08..0x77>          - [read] Does a device answer at this address?
+  addr                             - [cached] Selected address and the one in use
+  addr <0x3c|0x3d>                 - [cached] Select the address for init and own attach
+  busrecover confirm               - [bus] Free a stuck bus
+[owner]
+  own                              - [cached] State of the operations that own poll moves on
+  own attach                       - [setting] Bind the driver to the address of addr, no transfer
+  own init                         - [setting] Send all settings, the panel stays off
+  own flush                        - [setting] Send what is not sent yet
+  own wake                         - [setting] Panel on
+  own sleep                        - [setting] Panel off
+  own resync                       - [setting] Send settings and picture, then panel on
+  own shutdown                     - [setting] Panel and charge pump off
+  own scroll <left|up|both>        - [setting] Start a scroll of the whole picture
+  own move <left|right>            - [setting] The picture moves by one column, once
+  own poll <transfers:0..8>        - [setting] Move it on
+  own detach                       - [setting] Forget the panel, no transfer
+[tests]
+  stress <count:1..100000>         - [setting] Whole pictures, one row for 100, then an empty one
+  selftest                         - [setting] All kinds of calls, the counters of health start again
+```
+
+Second names: `ver`, `begin`, `settings`, `config`, `drv`, `counters`, `soak`.
 
 The HIL runner classifies serial responses and records configuration and health
 counters. Match expectations to the fields printed by `version`. For example,
@@ -996,20 +1069,14 @@ maintained evidence summary is committed.
 
 ### Example Helpers (`examples/common/`)
 
-Not part of the library. These implement diagnostic project-level glue and
-keep the examples self-contained:
+Not part of the library:
 
 | File | Purpose |
 |------|---------|
-| `BoardConfig.h` | Example-only pin, address, geometry, and bus-speed constants |
-| `BuildConfig.h` | Compile-time `LOG_LEVEL` configuration |
-| `Log.h` | Serial logging macros (`LOGE`/`LOGW`/`LOGI`/`LOGD`/`LOGT`/`LOGV`) |
-| `I2cTransport.h` | Arduino Wire adapter for the bring-up example |
-| `IdfI2cTransport.*` | ESP-IDF `driver/i2c_master.h` adapter for the native example |
-| `I2cScanner.h` | I2C bus scanner with table output |
-| `CliStyle.h` | Help-table formatting for the Arduino CLI |
-| `CommandHandler.h` | Command parsing helpers (`readLine`, `match`, `parseInt`) |
-| `HealthDiag.h` | Verbose health diagnostics with color, snapshots, and `HealthMonitor` |
+| `BoardConfig.h` | Pins, address and panel of the examples |
+| `Ssd1315Bus.h` | I2C callback of the driver on the shared bus, for Arduino and ESP-IDF |
+| `Ssd1315Console.*` | The commands of the console |
+| `testkit/` | Copy of the shared console and I2C bus, with a hash for each file |
 
 ## API Reference
 
@@ -1230,15 +1297,10 @@ driver instance.
 The driver can be consumed as an ESP-IDF component. Applications own the
 `i2c_master_bus_handle_t` and `i2c_master_dev_handle_t`, then provide callbacks
 through `Config::i2cWrite`, `Config::nowMs`, and `Config::cooperativeYield`.
-`examples/espidf_basic` is a native ESP-IDF bring-up CLI built on
-`driver/i2c_master.h`. Its `transport::initIdfI2c(sda, scl, freq, address)`
-allocates the example's bus/device and mutex; it does not set transfer deadlines.
-`Config::i2cTimeoutMs` supplies the total mutex-wait plus transmit callback
-budget, possibly reduced by an operation deadline. Old native `initWire` calls
-must use the new name and remove the unused timeout argument. Arduino's
-separate `initWire` timeout remains meaningful and unchanged. See
-[docs/IDF_PORT.md](docs/IDF_PORT.md) for resource lifetime, migration, and the
-diagnostic scan's separate timeout bounds.
+`examples/espidf_basic` is a native application with the diagnostic console, and
+`examples/common/Ssd1315Bus.h` shows the write callback. `Config::i2cTimeoutMs` is
+the limit of one callback, possibly reduced by an operation deadline. See
+[docs/IDF_PORT.md](docs/IDF_PORT.md).
 
 ## Building
 
@@ -1265,8 +1327,8 @@ compiler-path workaround to this library. On other operating systems, replace
 .\scripts\pio.cmd run -e esp32s3dev
 .\scripts\pio.cmd run -e esp32s2dev
 
-# Run host/native tests (the native environment is a test target)
-.\scripts\pio.cmd test -e native
+# Run host tests of the driver, and of the shipped console with a model of the panel
+.\scripts\pio.cmd test -e native -e native_console
 
 # Generate public API documentation (Doxygen + Graphviz); warnings fail
 doxygen Doxyfile
@@ -1282,7 +1344,7 @@ idf.py -C examples/espidf_basic build
 Use `esp32s2` instead of `esp32s3` for the other supported native target.
 For the complete CI matrix, repeat in clean ESP-IDF v5.5.5 and v6.1
 environments with separate build/configuration state for each SDK/target pair.
-See [the IDF guide](docs/IDF_PORT.md) for the native adapter contract.
+See [the IDF guide](docs/IDF_PORT.md).
 
 ## Validation
 
@@ -1293,10 +1355,11 @@ python tools/check_cli_contract.py
 python tools/check_idf_example_contract.py
 python tools/testkit/check_copy.py
 python scripts/generate_version.py check
+python -B tools/test_generate_version.py
 python -B tools/test_hil_runner_parser.py
 python -B tools/test_package_contents.py
 python tools/run_ssd1315_hil.py --dry-run --mode all --soak-ops 10
-.\scripts\pio.cmd test -e native
+.\scripts\pio.cmd test -e native -e native_console
 .\scripts\pio.cmd run -e esp32s3dev
 .\scripts\pio.cmd run -e esp32s2dev
 .\scripts\pio.cmd pkg pack
@@ -1363,6 +1426,7 @@ remain open before field-grade qualification. Use
 - `AGENTS.md` - repository engineering rules
 - [docs/DOCUMENTATION.md](docs/DOCUMENTATION.md) - documentation map and evidence policy
 - [docs/RELEASING.md](docs/RELEASING.md) - release procedure
+- `examples/README.md` - the diagnostic console
 - [docs/IDF_PORT.md](docs/IDF_PORT.md) - ESP-IDF component and example notes
 - [docs/SSD1315_CONTROLLER_REFERENCE.md](docs/SSD1315_CONTROLLER_REFERENCE.md) - controller and module facts the driver relies on
 - [docs/SSD1315_HIL_RUNBOOK.md](docs/SSD1315_HIL_RUNBOOK.md) - hardware validation procedure and per-target evidence form

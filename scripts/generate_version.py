@@ -149,14 +149,17 @@ def _resolve_namespace(library_data: Dict[str, object], namespace_dir: Path) -> 
 def _get_git_info(project_root: Path) -> Tuple[str, str]:
     try:
         commit_result = subprocess.run(
-            ["git", "rev-parse", "--short", "HEAD"],
+            ["git", "rev-parse", "--show-prefix", "HEAD"],
             cwd=project_root,
             capture_output=True,
             text=True,
             timeout=2,
             check=False,
         )
-        commit = commit_result.stdout.strip() if commit_result.returncode == 0 else "unknown"
+        prefix, _, commit = commit_result.stdout.partition("\n")
+        commit = commit.strip()
+        if commit_result.returncode != 0 or prefix:  # no repository, or the library is a part of another one
+            return "unknown", "unknown"
 
         status_result = subprocess.run(
             ["git", "status", "--porcelain", "--untracked-files=no"],
@@ -166,8 +169,9 @@ def _get_git_info(project_root: Path) -> Tuple[str, str]:
             timeout=2,
             check=False,
         )
-        git_status = "dirty" if status_result.stdout.strip() else "clean"
-        return commit or "unknown", git_status
+        if status_result.returncode != 0:
+            return commit, "unknown"
+        return commit, "dirty" if status_result.stdout.strip() else "clean"
     except Exception:
         return "unknown", "unknown"
 

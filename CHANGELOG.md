@@ -29,9 +29,53 @@ later removed. Use [README.md](README.md) for current contracts and
 - A table of the calls that write at the `SSD1315` class, and a table of the chip
   functions with their calls in the README. `tools/check_driver_tables.py`
   compares both with the code.
+- `examples/README.md`, a list of all console commands in the README, and a PC test of
+  the shipped console with a model of the panel (`native_console`).
+- New console commands: `off`, `status`, `result`, `cancel`, `color`, `help <group>`,
+  `help <command>`, `init <pages>`, `profile`, `shutdown`, `invalidate`, `testpic`,
+  `textat`, `hline`, `flush all`, `scroll`, `move`, `probe <address>`, `addr`,
+  `busrecover` and the `own` commands for the cooperative operations. `cancel` stops
+  every command that runs.
 
 ### Changed
 
+- The console is new and now the same on Arduino and ESP-IDF. It is on the shared
+  parts in `examples/common/testkit/`. Every command ends with one line that has
+  code, detail and effect, a program can send requests with a checksum, and no
+  command blocks the input. OK comes after the panel has taken the whole picture. The
+  driver codes `BUSY` and `CANCELLED` are shown as `DRIVER_BUSY` and
+  `DRIVER_CANCELLED`, because the short words belong to the command that runs.
+  `tools/run_ssd1315_hil.py` still speaks to the old console.
+- The console puts a picture with more than half of the pixels on out after 10 s,
+  because an OLED ages. It starts also without a panel and says so.
+- These console words do something else than before:
+
+  | Command | Before | Now |
+  | --- | --- | --- |
+  | `cfg`, `settings` | Limits, electrical settings, buffer and states | What the driver has sent, with a check sum of the picture. `profile` shows size, electrical settings and limits, `status` the states |
+  | The start | A scan and a picture with a short help | An empty picture |
+  | `text <text>` | One line in the middle | From the top, a new line after 21 characters. `textat` writes into the picture |
+  | `buffer <n>` | First bytes of the buffer | One page |
+  | `char` | Took a character or its code | Takes the code |
+  | `bitmap` | A built-in 8x8 picture | Width, height and data |
+  | `pattern` | `checker`, `vstripes`, `hstripes` | `checker`, `columns`, `rows` |
+  | `fade fade` | Fade out | `fade out` |
+  | `scrollv` | `<offset> [speed]` | `<speed> <rows>` |
+  | `scrollh`, `scrollv`, `pattern`, `fade`, `stress` | Last number could be left out | All numbers are needed |
+  | `line`, `rect`, `circle` and the other shapes | Always on | End with `on` or `off` |
+  | `display on` | Only the command | Sends the picture first |
+  | `cmd` | One byte, at once | 1 to 32 bytes in hex, needs `confirm` |
+  | `stress <n>` | Contrast commands | Whole pictures with a box that moves |
+  | `selftest` | Left its own picture and other settings | Sends the old settings and the old picture again |
+  | `probe` | Showed the health before and after | Only if the chip answers |
+  | Numbers | Cut or wrapped when too large | Refused |
+
+- The examples run I2C at 380 kHz instead of 400 kHz, because the ESP32 holds SCL
+  low for less than the 1300 ns of Fast mode at 400 kHz.
+- The Arduino monitor uses DTR only on the ESP32-S2. Elsewhere DTR and RTS select
+  reset and boot mode.
+- The version shows the full commit hash, also on ESP-IDF. The Git status is `unknown`
+  if Git fails or if the library is a part of another repository, not `clean`.
 - The oldest supported ESP-IDF is 5.5.5. CI builds the native example with 5.5.5
   and 6.1. The Arduino check on the older 54.03.20 platform is gone.
 - The display-on guard is rounded up to whole clock steps and gets one step more,
@@ -54,12 +98,6 @@ later removed. Use [README.md](README.md) for current contracts and
   `PANEL_NOT_READY`. Keep polling or call `waitFlush()` until the panel is ON,
   then retry. Page-buffer replacement returns `STATE_ERROR`. Call
   `stopScroll()` and complete a new iteration, writing every window.
-- Rename the native ESP-IDF example initializer to
-  `initIdfI2c(sda, scl, freq, address)` with explicit arguments and remove its
-  unused timeout parameter. Initialization allocates resources;
-  `Config::i2cTimeoutMs` remains the driver callback budget for mutex wait plus
-  one transmit attempt. Migrate native callers to the new name and omit the
-  old timeout argument. Arduino's `initWire()` timeout behavior is unchanged.
 - Clarify page-window advancement, partial flushes, polling budgets, clock
   requirements and raw command effects. Update build, release and hardware
   validation guidance.
@@ -95,13 +133,9 @@ later removed. Use [README.md](README.md) for current contracts and
   is at or below the vertical offset of a scroll that is or may be running.
   Choose more rows or stop the scroll first.
 - Clear `gddramSynchronized` when a stop may have interrupted an active scroll.
-  The Arduino CLI refreshes its scroll status after `scrollh` and `scrollv`
-  and waits for the power-on guard in selftest. A failed rewrite leaves
-  scrolling stopped. Check the result before retrying.
+  A failed rewrite leaves scrolling stopped. Check the result before retrying.
 - Fix `fillCircle()` leaving the leftmost pixel unchanged when drawing or
   erasing circles with radii 1–3.
-- Use the driver's canonical error names in Arduino diagnostics so codes such
-  as `CANCELLED` and `CONTROL_STATE_UNKNOWN` print correctly.
 - Stop recompiling the framework after each commit in PlatformIO builds:
   `generate_version.py` also runs as a `post:` script and adds the build
   metadata and commit to project sources only.
@@ -110,8 +144,22 @@ later removed. Use [README.md](README.md) for current contracts and
 
 ### Removed
 
-- Remove unused internal driver code, redundant Arduino diagnostic helpers
-  and unused test scaffolding.
+- Console commands `telemetry`, `monitor`, `verbose`, `brief`, `threshold`,
+  `bufsize`, `statex`, `?`, `featuretest`, `demo`, `sleep` (use `display`), `reset`
+  (use `init`), `read` (use `health`), `bright` (use `contrast`), `scrollstop` (use
+  `scroll stop`), `cmd2`, `cmd3` and `cmdlist` (use `cmd`), `pageiter` (use
+  `init <pages>`), `stress_mix`, `soakstep`, `flushstress` and `burst` (use `stress`),
+  `touch`, `userpages`, `activepage`, `pagecycle`, `autosleep`, `clearerr` and `dirty`
+  (their calls are in `selftest`). `contrast`, `invert`, `zoom` and the other settings
+  without a value are gone too (use `cfg`). Commands in upper case are refused.
+- The console no longer shows free heap, reset reason, revision of the MCU, size of
+  flash and PSRAM, the time of the build, the two profile names, the byte budget, and
+  the stored values of auto sleep and page cycling.
+- The own I2C and console helpers of the examples (`I2cTransport.h`,
+  `IdfI2cTransport`, `I2cScanner.h`, `CommandHandler.h`, `HealthDiag.h`, `CliStyle.h`,
+  `BuildConfig.h` and `Log.h`). `examples/common/Ssd1315Bus.h` replaces the transport
+  for both frameworks.
+- Remove unused internal driver code and unused test scaffolding.
 - Retire completed prompts, their queue and resolved audits to Git history.
   The [hardware ledger](docs/SSD1315_HARDWARE_VALIDATION.md) tracks the
   remaining qualification work.

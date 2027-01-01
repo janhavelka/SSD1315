@@ -109,9 +109,8 @@ enum class EffectState : uint8_t {
 struct OperationOptions {
   uint32_t requestId = 0; ///< Nonzero caller identity; adjacent requests must differ.
   bool useDeadline = false; ///< true when deadlineMs bounds transport-attempt phases.
-  /// Absolute monotonic deadline. The first poll makes a time limit of it: at most
-  /// INT32_MAX ms ahead of that poll, a deadline that is not ahead sends nothing.
-  uint32_t deadlineMs = 0;
+  uint32_t deadlineMs = 0; ///< Absolute monotonic deadline. The first poll makes a time limit of it: at most
+                           ///< INT32_MAX ms ahead of that poll, a deadline that is not ahead sends nothing.
 };
 
 /** @brief Stable, allocation-free operation progress snapshot. */

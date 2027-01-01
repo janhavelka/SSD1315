@@ -1,5 +1,10 @@
+set(common "../../common")
 idf_component_register(
-  SRCS "main.cpp" "../../common/IdfI2cTransport.cpp"
-  INCLUDE_DIRS "." "../../common" "../../.."
-  REQUIRES SSD1315 esp_driver_i2c esp_driver_gpio esp_timer freertos vfs
+  SRCS "main.cpp" "${common}/Ssd1315Console.cpp" "${common}/testkit/testkit_console.cpp"
+  INCLUDE_DIRS "." "${common}"
 )
+target_compile_features(${COMPONENT_LIB} PRIVATE cxx_std_17)
+target_compile_options(${COMPONENT_LIB} PRIVATE -Wall -Wextra)
+
+include("${common}/testkit/testkit_git.cmake")
+testkit_git(${COMPONENT_LIB} SSD1315)

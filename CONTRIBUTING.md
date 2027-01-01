@@ -26,6 +26,9 @@ Thank you for considering contributing to this project!
 - Return `Status` from new fallible public APIs; do not add exceptions, hidden
   allocation, logging, waits, retries, or background tasks to core.
 - Keep `tick()` and cooperative polling bounded and allocation-free.
+- The console is one source for Arduino and ESP-IDF, `examples/common/Ssd1315Console.cpp`:
+  one table row and one short function for each command. Never edit the copies in
+  `examples/common/testkit/`, `tools/testkit/` and `test/testkit/`.
 - Follow `.clang-format`, use `constexpr` instead of constant macros, and prefer
   explicit state and ownership over speculative abstractions.
 - Do not edit `include/ssd1315/Version.h` manually. `library.json` is the
@@ -64,7 +67,7 @@ another PlatformIO Core.
 Choose the applicable commands from the repository root:
 
 ```powershell
-.\scripts\pio.cmd test -e native
+.\scripts\pio.cmd test -e native -e native_console
 .\scripts\pio.cmd run -e esp32s3dev
 .\scripts\pio.cmd run -e esp32s2dev
 python tools/check_core_timing_guard.py
@@ -73,6 +76,7 @@ python tools/check_cli_contract.py
 python tools/check_idf_example_contract.py
 python tools/testkit/check_copy.py
 python scripts/generate_version.py check
+python -B tools/test_generate_version.py
 python tools/test_hil_runner_parser.py
 python -B tools/test_package_contents.py
 python tools/run_ssd1315_hil.py --dry-run --mode benchmark --soak-ops 10
@@ -80,6 +84,11 @@ python tools/run_ssd1315_hil.py --dry-run --mode arduino-extended
 doxygen Doxyfile
 git diff --check
 ```
+
+A change of a console command also changes `test/test_console/session.txt` and the
+list in `README.md`. Both are written again by the built test with `--write`, for
+example `.pio\build\native_console\program.exe --write`. Read the difference before
+you commit it.
 
 Changes to packaging should also run `.\scripts\pio.cmd pkg pack` on Windows
 (or `pio pkg pack` elsewhere), followed by

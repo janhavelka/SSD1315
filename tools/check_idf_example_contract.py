@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+"""The ESP-IDF example runs the shared console without Arduino, and its settings open the right port."""
 from __future__ import annotations
 
 import pathlib
@@ -6,121 +7,22 @@ import re
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-IDF_PROJECT = ROOT / "examples" / "espidf_basic"
-IDF_MAIN = ROOT / "examples" / "espidf_basic" / "main"
-
-MANDATORY_COMMANDS = [
-    "help",
-    "version",
-    "scan",
-    "probe",
-    "recover",
-    "drv",
-    "health",
-    "read",
-    "cfg",
-    "stress",
-    "stress_mix",
-    "soakstep",
-    "selftest",
-    "contrast",
-    "invert",
-    "flipx",
-    "flipy",
-    "display",
-    "sleep",
-    "allon",
-    "zoom",
-    "fade",
-    "scrollh",
-    "scrollv",
-    "text",
-    "clear",
-    "fill",
-    "pattern",
-    "line",
-    "rect",
-    "circle",
-    "pixel",
-    "flush",
-    "flushrect",
-    "demo",
-    "monitor",
-    "reset",
-]
-
-REQUIRED_IDF_TOKENS = [
-    'extern "C" void app_main',
-    "#include <driver/i2c_master.h>",
-    "i2c_master_probe",
-    "IdfI2cTransport.cpp",
-    "transport::wireWrite",
-    "transport::nowMs",
-    "transport::cooperativeYield",
-    "vTaskDelay",
-    "xSemaphoreCreateMutex",
-    "xSemaphoreTake",
-    "xSemaphoreTake(ctx->mutex, 0)",
-    "elapsedUs >= timeoutUs",
-    "elapsedUs + 999ULL",
-    "fcntl(",
-    "O_NONBLOCK",
-    "getchar()",
-    "char input[",
-    "Results:",
-    "Total ops:",
-    "Successes:",
-    "Failures:",
-    "SOAK n=",
-    " df=",
-    "Usage: soakstep <count 1-10000>",
-    "Count must be 1-10000",
-    "text[0] == '-'",
-    "display.requestFlushRect",
-    "display.waitFlush(transport::nowMs(nullptr), 1000)",
-    "display.startFlush(options)",
-    "display.pollOperation(transport::nowMs(nullptr), 1, 128)",
-    "display.takeOperationResult(result)",
-    "SSD1315::toString(st.code)",
-]
-
-REQUIRED_CFG_TOKENS = [
-    "Config: controllerProfile=",
-    "panelProfile=",
-    "Config: addr=0x%02X geometry=%ux%u",
-    "pageBuffer=",
-    "budget=",
-    "clearOnBegin=",
-    "clearOnRecover=",
-    "scrollActive=",
-    "comPins=0x%02X",
-    "chargePump=0x%02X",
-    "iref=0x%02X",
-    "vcomh=0x%02X",
-    "clockDivide=",
-    "oscFrequency=",
-    "prechargePhase1=",
-    "prechargePhase2=",
-    "state=%s online=%s",
-    "healthOk=",
-    "healthFail=",
-    "consec=",
-    "controlDirty=",
-]
-
-FORBIDDEN_PATTERNS = [
-    r"ArduinoCompat",
-    r"IdfArduinoCompat",
-    r"Arduino\.h",
-    r"Wire\.h",
-    r"\bString\b",
-    r"\bSerial\b",
-    r"\bTwoWire\b",
-    r"01_basic_bringup_cli/main\.cpp",
-    r"driver/i2c\.h",
-    r"i2c_cmd_link",
-    r"i2c_driver_install",
-]
+EXAMPLE = "examples/espidf_basic"
+NO_ARDUINO = (f"{EXAMPLE}/main/main.cpp", "examples/common/Ssd1315Console.cpp", "examples/common/Ssd1315Console.h",
+              "examples/common/Ssd1315Bus.h", "examples/common/BoardConfig.h")
+FORBIDDEN = r"Arduino|Wire\.h|TwoWire|\bString\b|\bSerial\b|\b(?:millis|delay)\("
+TOKENS = {
+    f"{EXAMPLE}/main/main.cpp": ('extern "C" void app_main()',),
+    f"{EXAMPLE}/main/CMakeLists.txt": (
+        'set(common "../../common")', '"${common}/Ssd1315Console.cpp"', '"${common}/testkit/testkit_console.cpp"',
+        'include("${common}/testkit/testkit_git.cmake")', "testkit_git(${COMPONENT_LIB} SSD1315)"),
+    # The name of the component must not depend on the folder of the checkout.
+    f"{EXAMPLE}/components/SSD1315/CMakeLists.txt": ("src/SSD1315.cpp", "include"),
+    f"{EXAMPLE}/sdkconfig.defaults": ("CONFIG_ESP_CONSOLE_USB_CDC_RX_BUF_SIZE=256", "CONFIG_ESP_MAIN_TASK_STACK_SIZE=6144", "CONFIG_FREERTOS_HZ=1000"),
+    f"{EXAMPLE}/sdkconfig.defaults.esp32s2": ("CONFIG_ESP_CONSOLE_USB_CDC=y",),
+    f"{EXAMPLE}/sdkconfig.defaults.esp32s3": ("CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y",),
+    "idf_component.yml": ("esp32s2", "esp32s3"),
+}
 
 
 def fail(msg: str) -> None:
@@ -128,54 +30,24 @@ def fail(msg: str) -> None:
     raise SystemExit(1)
 
 
-def read(path: pathlib.Path, label: str) -> str:
-    if not path.exists():
-        fail(f"missing {label}: {path.as_posix()}")
-    return path.read_text(encoding="utf-8", errors="replace")
+def read(name: str) -> str:
+    path = ROOT / name
+    if not path.is_file():
+        fail(f"missing {name}")
+    return path.read_text(encoding="utf-8")
 
 
 def main() -> int:
-    main_text = read(IDF_MAIN / "main.cpp", "native ESP-IDF main")
-    project_cmake_text = read(IDF_PROJECT / "CMakeLists.txt", "ESP-IDF project CMake")
-    cmake_text = read(IDF_MAIN / "CMakeLists.txt", "ESP-IDF example CMake")
-    wrapper_cmake_text = read(
-        IDF_PROJECT / "components" / "SSD1315" / "CMakeLists.txt",
-        "stable local SSD1315 component wrapper",
-    )
-    transport_text = read(ROOT / "examples" / "common" / "IdfI2cTransport.cpp", "native I2C adapter")
-    combined = "\n".join([main_text, project_cmake_text, cmake_text, wrapper_cmake_text, transport_text])
-
-    for token in REQUIRED_IDF_TOKENS:
-        if token not in combined:
-            fail(f"required native ESP-IDF token missing: {token}")
-
-    for component in ("SSD1315", "esp_driver_i2c", "esp_driver_gpio", "esp_timer", "freertos"):
-        if re.search(rf"\b{re.escape(component)}\b", cmake_text) is None:
-            fail(f"ESP-IDF CMake missing required component '{component}'")
-
-    if "EXTRA_COMPONENT_DIRS" in project_cmake_text:
-        fail("ESP-IDF example must not depend on repository-root component directory name")
-    for token in ("src/SSD1315.cpp", "include"):
-        if token not in wrapper_cmake_text:
-            fail(f"stable SSD1315 component wrapper missing '{token}'")
-
-    for pattern in FORBIDDEN_PATTERNS:
-        if re.search(pattern, combined):
-            fail(f"forbidden Arduino/legacy token present: {pattern}")
-
-    for command in MANDATORY_COMMANDS:
-        if re.search(rf'"{re.escape(command)}"', main_text) is None:
-            fail(f"native CLI missing command '{command}'")
-
-    for token in REQUIRED_CFG_TOKENS:
-        if token not in main_text:
-            fail(f"native cfg output missing evidence token '{token}'")
-
-    manifest = read(ROOT / "idf_component.yml", "ESP-IDF component manifest")
-    for token in ("esp32s2", "esp32s3"):
-        if token not in manifest:
-            fail(f"idf_component.yml missing '{token}'")
-    if re.search(r"(?m)^\s*idf:\s*['\"]?>=5\.5\.5['\"]?\s*$", manifest) is None:
+    for name, tokens in TOKENS.items():
+        for token in tokens:
+            if token not in read(name):
+                fail(f"{name} missing token '{token}'")
+    for name in NO_ARDUINO:
+        if found := re.search(FORBIDDEN, re.sub(r"//.*", "", read(name))):
+            fail(f"{name} contains Arduino token '{found.group()}'")
+    if "EXTRA_COMPONENT_DIRS" in read(f"{EXAMPLE}/CMakeLists.txt"):
+        fail("the example must not depend on the folder name of the checkout")
+    if re.search(r"(?m)^\s*idf:\s*['\"]?>=5\.5\.5['\"]?\s*$", read("idf_component.yml")) is None:
         fail("idf_component.yml must declare the oldest tested IDF >=5.5.5")
 
     print("IDF example contract PASSED")

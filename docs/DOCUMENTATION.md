@@ -8,6 +8,7 @@
 - [SECURITY.md](../SECURITY.md): supported-release and reporting policy.
 - [AGENTS.md](https://github.com/janhavelka/SSD1315/blob/main/AGENTS.md): repository engineering rules.
 - [RELEASING.md](RELEASING.md): release preparation, exact-commit CI, tagging, and publication.
+- `examples/README.md`: how to use the diagnostic console.
 - [IDF_PORT.md](IDF_PORT.md): ESP-IDF component and native example notes.
 - [SSD1315_CONTROLLER_REFERENCE.md](SSD1315_CONTROLLER_REFERENCE.md): controller command, timing, power-sequence,
   GDDRAM, and Wisevision module facts the driver relies on.

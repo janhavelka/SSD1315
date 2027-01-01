@@ -43,6 +43,10 @@ jobs:
       - name: Build ${{ matrix.environment }}
         run: pio run -e ${{ matrix.environment }}
 
+      # The hardware test compares all 40 digits
+      - name: Check that the firmware names its whole commit
+        run: grep -aq "$(git rev-parse HEAD)" .pio/build/${{ matrix.environment }}/firmware.elf
+
   native-tests:
     runs-on: ubuntu-latest
     steps:
@@ -74,7 +78,7 @@ jobs:
         run: python tools/check_driver_tables.py
 
       - name: Run native tests
-        run: pio test -e native
+        run: pio test -e native -e native_console
 
   validate-library:
     runs-on: ubuntu-latest
@@ -103,7 +107,9 @@ jobs:
         run: python tools/check_idf_example_contract.py
 
       - name: Check generated version header
-        run: python scripts/generate_version.py check
+        run: |
+          python scripts/generate_version.py check
+          python -B tools/test_generate_version.py
 
       - name: Validate HIL tooling contracts
         run: |

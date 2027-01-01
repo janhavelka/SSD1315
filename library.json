@@ -64,6 +64,7 @@
       "idf_component.yml",
       "include/**",
       "src/**",
+      "examples/README.md",
       "examples/01_basic_bringup_cli/**",
       "examples/common/**",
       "examples/espidf_basic/**",

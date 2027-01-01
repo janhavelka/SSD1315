@@ -11,16 +11,8 @@
 #include <string>
 #include <type_traits>
 
-#include "Arduino.h"
-#include "Wire.h"
-
-TwoWire Wire;
-uint32_t gMillis = 0;
-uint32_t gMicros = 0;
-
 #include "SSD1315.h"
 #include "../FakePanel.h"
-#include "test_i2c_transport.cpp"
 
 namespace {
 
@@ -357,11 +349,11 @@ SSD1315::Status drawPrimitiveEquivalenceScene(SSD1315::SSD1315& display) {
   return SSD1315::Ok();
 }
 
-#include "test_panel.cpp"
+#include "test_panel.h"
 
 }  // namespace
 
-void setUp() { resetArduinoStubPins(); }
+void setUp() {}
 void tearDown() {}
 
 void test_status_ok() {
@@ -6694,12 +6686,6 @@ int main(int, char**) {
   runPanelTests();
   RUN_TEST(test_status_ok);
   RUN_TEST(test_status_helpers);
-  RUN_TEST(test_init_wire_propagates_pins_clock_and_timeout);
-  RUN_TEST(test_init_wire_propagates_begin_failure);
-  RUN_TEST(test_init_wire_bus_clear_releases_lines_and_bounds_stuck_bus);
-  RUN_TEST(test_wire_write_accepts_128_and_rejects_129_before_bus_use);
-  RUN_TEST(test_wire_write_partial_result_closes_transmission_and_reports_bus_error);
-  RUN_TEST(test_wire_result_mapping_is_exact);
   RUN_TEST(test_config_defaults);
   RUN_TEST(test_panel_profiles_apply_module_specific_defaults);
   RUN_TEST(test_canonical_api_symbols_exist);
