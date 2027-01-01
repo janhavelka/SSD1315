@@ -71,6 +71,7 @@ python tools/check_core_timing_guard.py
 python tools/check_driver_tables.py
 python tools/check_cli_contract.py
 python tools/check_idf_example_contract.py
+python tools/testkit/check_copy.py
 python scripts/generate_version.py check
 python tools/test_hil_runner_parser.py
 python -B tools/test_package_contents.py

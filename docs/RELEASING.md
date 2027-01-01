@@ -46,6 +46,7 @@ python -B tools/check_core_timing_guard.py
 python -B tools/check_driver_tables.py
 python -B tools/check_cli_contract.py
 python -B tools/check_idf_example_contract.py
+python -B tools/testkit/check_copy.py
 python -B tools/test_hil_runner_parser.py
 python -B tools/test_package_contents.py
 python -B tools/run_ssd1315_hil.py --dry-run

@@ -93,6 +93,9 @@ jobs:
       - name: Install Doxygen and Graphviz
         run: sudo apt-get update && sudo apt-get install -y doxygen graphviz
 
+      - name: Check the copied shared parts
+        run: python tools/testkit/check_copy.py
+
       - name: Enforce example CLI contract
         run: python tools/check_cli_contract.py
 

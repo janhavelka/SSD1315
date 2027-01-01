@@ -70,6 +70,7 @@
       "scripts/*.py",
       "scripts/*.cmd",
       "tools/*.py",
+      "tools/testkit/**",
       "docs/*.md",
       "docs/extracted-md/*.md"
     ]
