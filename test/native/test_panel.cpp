@@ -516,6 +516,183 @@ void test_flush_off_the_panel_leaves_a_failed_window() {
   TEST_ASSERT_TRUE(display.firstPage().ok());
 }
 
+/// clearDirty() while a flush runs: an edit that comes later is no data of this flush, whenever it comes.
+void test_edit_after_a_discard_is_no_retry_data() {
+  enum End { CANCELLED, FAILED, TIMED_OUT, INVALIDATED, ENDS };
+  for (int end = 0; end < ENDS; ++end) {
+    for (bool legacy : {false, true}) {
+      for (bool discard : {false, true}) {
+        if (legacy && end == CANCELLED) continue;
+        PanelBus bus;
+        SSD1315::Config config = panelConfig(bus);
+        config.pageBufferPages = 4;
+        SSD1315::SSD1315 display;
+        TEST_ASSERT_TRUE(display.begin(config).ok());
+        display.clearDirty();
+        display.setPixel(0, 0);
+        const auto poll = [&](uint32_t later) { return legacy ? display.pollFlush(bus.nowMs + later, 1, 64) : display.pollOperation(bus.nowMs + later, 1, 64); };
+        TEST_ASSERT_TRUE((legacy ? display.requestFlush() : display.startFlush(operationOptions(1))).ok());
+        TEST_ASSERT_TRUE(poll(0).inProgress());
+        if (discard) display.clearDirty();
+        display.setPixel(5, 25);  // page 3
+        if (end == FAILED) bus.failAt = bus.calls + 1;
+        if (end == CANCELLED) TEST_ASSERT_TRUE(display.cancelOperation().ok());
+        if (end == INVALIDATED) display.invalidatePanelState();
+        if (end == FAILED) ASSERT_CODE(I2C_NACK_ADDR, poll(0));
+        if (end == TIMED_OUT) ASSERT_CODE(TIMEOUT, poll(5000));
+        SSD1315::OperationResult result;
+        if (!legacy) TEST_ASSERT_TRUE(display.takeOperationResult(result).ok());
+        TEST_ASSERT_EQUAL_HEX8(discard ? 0x08 : 0x09, display.getSettings().dirtyPages);
+        if (end == INVALIDATED) {  // firstPage() needs a new initialization first
+          TEST_ASSERT_EQUAL(!discard, !display.clearDirtyIfIdle().ok());
+          continue;
+        }
+        TEST_ASSERT_EQUAL(discard ? SSD1315::Err::OK : SSD1315::Err::STATE_ERROR, display.firstPage().code);
+      }
+    }
+  }
+}
+void test_discard_counts_only_for_its_own_flush() {
+  PanelBus bus;
+  SSD1315::Config config = panelConfig(bus);
+  SSD1315::SSD1315 display;
+  TEST_ASSERT_TRUE(display.begin(config).ok());
+  display.setPixel(0, 0);
+  TEST_ASSERT_TRUE(display.requestFlush().ok());
+  display.clearDirty();
+  display.invalidatePanelState();  // a full buffer with nothing left for a retry
+  TEST_ASSERT_TRUE(display.clearDirtyIfIdle().ok());
+  config.pageBufferPages = 4;
+  TEST_ASSERT_TRUE(display.begin(config).ok());
+  TEST_ASSERT_TRUE(display.requestFlush().ok());
+  display.clearDirty();
+  display.setPixel(0, 0);
+  TEST_ASSERT_TRUE(display.waitFlush(bus.nowMs).ok());  // the old flush, its page stays dirty
+  TEST_ASSERT_TRUE(display.requestFlush().ok());
+  bus.failAt = bus.calls + 1;
+  ASSERT_CODE(I2C_NACK_ADDR, display.waitFlush(bus.nowMs));
+  ASSERT_CODE(STATE_ERROR, display.clearDirtyIfIdle());
+}
+void test_empty_flush_that_ends_early_shows_its_error() {
+  for (bool cancel : {false, true}) {
+    for (bool window : {false, true}) {  // a sent window waits for nextPage()
+      PanelBus bus;
+      SSD1315::Config config = panelConfig(bus);
+      if (window) config.pageBufferPages = 4;
+      SSD1315::SSD1315 display;
+      TEST_ASSERT_TRUE(display.begin(config).ok());
+      if (window) {
+        TEST_ASSERT_TRUE(display.firstPage().ok());
+        TEST_ASSERT_TRUE(display.startFlush(operationOptions(1)).ok());
+        SSD1315::OperationResult sentWindow;
+        while (display.pollOperation(bus.nowMs, 8).inProgress()) {}
+        takeSuccessfulOperation(display, sentWindow);
+      }
+      const uint32_t good = display.totalSuccess();
+      (void)sent(bus);
+      SSD1315::OperationOptions options = operationOptions(2);
+      options.useDeadline = true;
+      options.deadlineMs = bus.nowMs;
+      TEST_ASSERT_TRUE(display.startFlush(options).ok());
+      if (cancel) TEST_ASSERT_TRUE(display.cancelOperation().ok()); else ASSERT_CODE(TIMEOUT, display.pollOperation(bus.nowMs, 1));
+      const SSD1315::Err wanted = cancel ? SSD1315::Err::CANCELLED : SSD1315::Err::TIMEOUT;
+      TEST_ASSERT_EQUAL(window ? SSD1315::Err::OK : wanted, display.getFlushStatus().lastError.code);
+      TEST_ASSERT_EQUAL(cancel ? SSD1315::Err::OK : wanted, display.lastError().code);  // a wish of the caller is no error
+      SSD1315::OperationResult result;
+      TEST_ASSERT_TRUE(display.takeOperationResult(result).ok());
+      TEST_ASSERT_EQUAL(wanted, result.status.code);
+      ASSERT_CODE(RESULT_NOT_AVAILABLE, display.takeOperationResult(result));
+      ASSERT_SENT(bus, "");
+      TEST_ASSERT_EQUAL_UINT32(good, display.totalSuccess());
+      TEST_ASSERT_EQUAL_UINT32(0, display.totalFailures());
+      if (window) TEST_ASSERT_TRUE(display.nextPage() && display.pageBufferYOffset() == 32);
+      display.setPixel(0, 32);
+      TEST_ASSERT_TRUE(display.requestFlush().ok() && display.waitFlush(bus.nowMs).ok());
+      TEST_ASSERT_TRUE(display.getFlushStatus().lastError.ok());
+    }
+  }
+}
+void test_hidden_ids_do_not_refuse_an_id_of_the_caller() {
+  for (uint32_t id = 0x80000001U; id < 0x80000008U; ++id) {
+    PanelBus bus;
+    SSD1315::SSD1315 display;
+    TEST_ASSERT_TRUE(display.begin(panelConfig(bus)).ok());
+    TEST_ASSERT_TRUE(display.requestFlushRect(0, 0, 1, 1).ok());
+    ASSERT_CODE(BUSY, display.startHorizontalScroll(true, 0, 7));  // refused
+    TEST_ASSERT_TRUE(display.waitFlush(bus.nowMs).ok());
+    TEST_ASSERT_TRUE(display.startHorizontalScroll(true, 0, 7).ok());
+    TEST_ASSERT_TRUE(display.startVerticalScrollOperation(operationOptions(id), true, 0, 7, SSD1315::ScrollSpeed::FRAMES_5, 1).ok());
+    while (display.pollOperation(bus.nowMs, 8).inProgress()) {}
+    SSD1315::OperationResult result;
+    takeSuccessfulOperation(display, result);
+    ASSERT_CODE(INVALID_CONFIG, display.startSleep(operationOptions(id)));  // two of the caller must differ
+  }
+}
+void test_rectangle_outside_of_the_ram_window() {
+  PanelBus bus;
+  SSD1315::Config config = panelConfig(bus);
+  config.pageBufferPages = 2;
+  SSD1315::SSD1315 display;
+  TEST_ASSERT_TRUE(display.begin(config).ok());
+  TEST_ASSERT_TRUE(display.firstPage().ok());
+  while (display.nextPage()) TEST_ASSERT_TRUE(display.waitFlush(bus.nowMs).ok());
+  TEST_ASSERT_TRUE(display.setSleep(false).ok());
+  TEST_ASSERT_TRUE(display.startHorizontalScroll(true, 0, 7).ok());
+  (void)sent(bus);
+  TEST_ASSERT_TRUE(display.requestFlushRect(2, 16, 1, 40).ok());  // the window has the rows 0 to 15
+  ASSERT_CODE(STATE_ERROR, display.requestFlushRect(2, 15, 1, 1));
+  ASSERT_CODE(STATE_ERROR, display.requestFlushRect(2, 15, 1, 40));
+  TEST_ASSERT_FALSE(display.isDirty());
+  display.setPixel(0, 0);
+  ASSERT_CODE(STATE_ERROR, display.requestFlushRect(2, 16, 1, 40));  // something else waits for the flush
+  ASSERT_SENT(bus, "");
+  // and in the second window the rows 16 to 31 count
+  SSD1315::SSD1315 second;
+  TEST_ASSERT_TRUE(second.begin(config).ok());
+  TEST_ASSERT_TRUE(second.firstPage().ok());
+  TEST_ASSERT_TRUE(second.nextPage() && second.waitFlush(bus.nowMs).ok() && second.nextPage());
+  second.clearDirty();
+  TEST_ASSERT_TRUE(second.startHorizontalScroll(true, 0, 7).ok());
+  TEST_ASSERT_TRUE(second.requestFlushRect(0, 0, 9, 16).ok());
+  ASSERT_CODE(STATE_ERROR, second.requestFlushRect(0, 0, 9, 17));
+  ASSERT_CODE(STATE_ERROR, second.requestFlushRect(0, 31, 9, 9));
+  TEST_ASSERT_FALSE(second.isDirty());
+  TEST_ASSERT_TRUE(second.stopScroll().ok());
+  TEST_ASSERT_TRUE(second.requestFlushRect(0, 31, 9, 9).ok());
+  TEST_ASSERT_TRUE(second.isFlushing());
+}
+/// The rule of the README after false from nextPage(): first isPageIterating(), then lastError().
+void test_why_next_page_returned_false() {
+  enum Path { COMPLETE, TRANSFER_FAILED, REFUSED, COMPLETE_AFTER_A_RETRY, PATHS };
+  for (int path = 0; path < PATHS; ++path) {
+    PanelBus bus;
+    SSD1315::Config config = panelConfig(bus);
+    config.pageBufferPages = 4;
+    SSD1315::SSD1315 display;
+    TEST_ASSERT_TRUE(display.begin(config).ok());
+    TEST_ASSERT_TRUE(display.firstPage().ok());
+    if (path == TRANSFER_FAILED || path == COMPLETE_AFTER_A_RETRY) bus.failAt = bus.calls + 1;
+    bool more = true;
+    if (path == REFUSED) {
+      bus.failAt = bus.calls + 1;
+      ASSERT_CODE(I2C_NACK_ADDR, display.setContrast(5));
+    }
+    for (int call = 0; more && call < 10; ++call) {
+      display.clearLastError();
+      more = display.nextPage();
+      if (!more && path == COMPLETE_AFTER_A_RETRY && display.isPageIterating()) {
+        more = display.nextPage();
+      }
+      (void)display.waitFlush(bus.nowMs);
+    }
+    TEST_ASSERT_FALSE(more);
+    TEST_ASSERT_EQUAL(path == TRANSFER_FAILED, display.isPageIterating());
+    TEST_ASSERT_EQUAL(path == TRANSFER_FAILED ? SSD1315::Err::I2C_NACK_ADDR : SSD1315::Err::OK, display.getFlushStatus().lastError.code);
+    if (path != TRANSFER_FAILED) TEST_ASSERT_EQUAL(path == REFUSED ? SSD1315::Err::CONTROL_STATE_UNKNOWN : SSD1315::Err::OK, display.lastError().code);
+    TEST_ASSERT_EQUAL(path == COMPLETE || path == COMPLETE_AFTER_A_RETRY, display.getSettings().gddramSynchronized);
+  }
+}
+
 void test_current_page_is_always_a_page() {
   PanelBus bus;
   SSD1315::SSD1315 display;
@@ -672,16 +849,116 @@ void test_waits_in_clock_steps() {
     config.clockStepMs = step;
     ASSERT_CODE(INVALID_CONFIG, display.attach(config));
   }
-  // The longest wait ends too
-  SSD1315::Config config = panelConfig(bus);
-  config.clearOnBegin = false;
-  config.displayOnDelayMs = UINT32_MAX;
-  TEST_ASSERT_TRUE(display.begin(config).ok());
-  flushAll(display, bus);
-  TEST_ASSERT_TRUE(display.setSleep(false).ok());
-  display.tick(1000);
-  display.tick(1000 + UINT32_MAX - 60000);
-  TEST_ASSERT_EQUAL(SSD1315::PanelPowerState::ON, display.panelPowerState());
+}
+
+void test_longest_times_end_with_every_clock_step() {
+  constexpr uint32_t LONGEST = UINT32_MAX - 120000;
+  for (uint32_t step : {1U, 10U, 100U}) {
+    for (uint32_t start : {0U, 1000U, 4294967000U}) {
+      const uint32_t before = LONGEST / step * step - (LONGEST % step == 0 ? step : 0);  // the last reading that is too early
+      for (uint32_t wait : {LONGEST, UINT32_MAX}) {
+        PanelBus bus;
+        SSD1315::Config config = panelConfig(bus);
+        config.clearOnBegin = false;
+        config.displayOnDelayMs = wait;
+        config.flushTimeoutMs = 0;
+        config.clockStepMs = step;
+        SSD1315::SSD1315 display;
+        TEST_ASSERT_TRUE(display.begin(config).ok());
+        flushAll(display, bus);
+        TEST_ASSERT_TRUE(display.setSleep(false).ok());
+        display.tick(start);
+        display.tick(start + before);
+        TEST_ASSERT_EQUAL(SSD1315::PanelPowerState::STARTING, display.panelPowerState());
+        display.tick(start + before + step);
+        TEST_ASSERT_EQUAL(SSD1315::PanelPowerState::ON, display.panelPowerState());
+
+        config.displayOnDelayMs = 0;
+        config.flushTimeoutMs = wait;
+        TEST_ASSERT_TRUE(display.begin(config).ok());
+        TEST_ASSERT_TRUE(display.requestFlush().ok());
+        TEST_ASSERT_TRUE(display.pollFlush(start, 1, 64).inProgress());
+        TEST_ASSERT_TRUE(display.pollFlush(start + before, 1, 64).inProgress());
+        ASSERT_CODE(TIMEOUT, display.pollFlush(start + before + step, 1, 64));
+
+        TEST_ASSERT_TRUE(display.requestFlush().ok());
+        bus.nowMs = start + before + step;
+        bus.commands.clear();
+        ASSERT_CODE(TIMEOUT, display.waitFlush(start, wait));
+        ASSERT_SENT(bus, "");
+      }
+    }
+  }
+}
+
+/// A clock that goes back does not bring back time that was over, before and after the start and over the end of the range.
+void test_time_left_never_grows() {
+  for (uint32_t start : {1000U, UINT32_MAX - 300U}) {
+    PanelBus bus;
+    SSD1315::Config config = panelConfig(bus);
+    config.i2cTimeoutMs = 10000;
+    config.flushTimeoutMs = 0;
+    SSD1315::SSD1315 display;
+    TEST_ASSERT_TRUE(display.begin(config).ok());
+    display.fill();
+    SSD1315::OperationOptions options = operationOptions(1);
+    options.useDeadline = true;
+    options.deadlineMs = start + 500;
+    TEST_ASSERT_TRUE(display.startFlush(options).ok());
+    constexpr struct { int32_t at; uint32_t left; } POLLS[] = {{0, 500}, {499, 1}, {400, 1}, {-200, 1}, {499, 1}, {500, 0}};
+    for (const auto& x : POLLS) {
+      bus.lastTimeoutMs = 0;
+      const SSD1315::Status s = display.pollOperation(start + static_cast<uint32_t>(x.at), 1, 64);
+      TEST_ASSERT_EQUAL(x.left == 0 ? SSD1315::Err::TIMEOUT : SSD1315::Err::IN_PROGRESS, s.code);
+      TEST_ASSERT_EQUAL_UINT32(x.left, bus.lastTimeoutMs);
+    }
+    // and with waitFlush()
+    SSD1315::OperationResult result;
+    TEST_ASSERT_TRUE(display.takeOperationResult(result).ok());
+    static uint32_t readings, first, longest;
+    readings = 0, first = start, longest = 0;
+    config.nowMs = [](void*) { constexpr uint32_t AT[] = {0, 499, 400}; return first + AT[std::min<uint32_t>(readings++, 2)]; };
+    config.clearOnBegin = false;
+    config.i2cWrite = [](uint8_t, const uint8_t*, size_t, uint32_t timeoutMs, void*) {
+      if (readings > 2) longest = std::max(longest, timeoutMs);
+      return SSD1315::TransportResult::Ok();
+    };
+    TEST_ASSERT_TRUE(display.begin(config).ok());
+    TEST_ASSERT_TRUE(display.requestFlush().ok());
+    readings = 0, longest = 0;
+    TEST_ASSERT_TRUE(display.waitFlush(start, 500).ok());
+    TEST_ASSERT_EQUAL_UINT32(1, longest);
+  }
+}
+
+/// A clock with a step of 100 ms and a yield of 10 us: no blocking call takes it for a stalled one. A clock that stands still ends.
+void test_coarse_clock_is_not_a_stalled_one() {
+  static uint32_t microseconds;
+  for (bool stands : {false, true}) {
+    microseconds = 0;
+    PanelBus bus;
+    SSD1315::Config config = panelConfig(bus);
+    config.clockStepMs = 100;
+    config.nowMs = [](void*) { return microseconds / 100000 * 100; };
+    config.cooperativeYield = [](void*) { microseconds += 10; };
+    SSD1315::SSD1315 display;
+    TEST_ASSERT_TRUE(display.begin(config).ok());
+    if (stands) config.cooperativeYield = [](void*) {};
+    config.displayOnDelayMs = stands ? 0 : 150;
+    bus.nowMs += 1000;  // the clock of the panel model
+    TEST_ASSERT_TRUE(display.begin(config).ok());
+    (void)sent(bus);
+    const SSD1315::Status s = display.scrollContent(true, 0, 7);
+    TEST_ASSERT_EQUAL(stands ? SSD1315::Err::TIMEOUT : SSD1315::Err::OK, s.code);
+    ASSERT_SENT(bus, "2D 00 00 01 07 00 7F");
+    TEST_ASSERT_EQUAL_UINT32(stands ? 1 : 0, display.totalFailures());
+    if (stands) continue;
+    TEST_ASSERT_TRUE(display.setSleep(true).ok() && display.requestFlush().ok());
+    TEST_ASSERT_TRUE(display.waitFlush(microseconds / 100000 * 100).ok());
+    TEST_ASSERT_TRUE(display.setSleep(false).ok());
+    TEST_ASSERT_TRUE(display.waitFlush(microseconds / 100000 * 100).ok());  // the guard of the wake
+    TEST_ASSERT_EQUAL(SSD1315::PanelPowerState::ON, display.panelPowerState());
+  }
 }
 
 // ---------------------------------------------------------------- scrolling
@@ -790,7 +1067,10 @@ void test_content_scroll_moves_panel_and_framebuffer() {
     if (!flipX) {
       ASSERT_SENT(bus, "21 78 78 22 02 02 40*1 21 78 78 22 03 03 40*1 21 78 78 22 04 04 40*1 21 78 78 22 05 05 40*1");
     } else {  // the whole pages
-      TEST_ASSERT_EQUAL_STRING("21 00 7F 22 02 02 40*64 40*64", sent(bus).substr(0, 29).c_str());
+      ASSERT_SENT(bus, "21 00 7F 22 02 02 40*64 40*64 21 00 7F 22 03 03 40*64 40*64 21 00 7F 22 04 04 40*64 40*64 21 00 7F 22 05 05 40*64 40*64");
+      TEST_ASSERT_TRUE(display.scrollContent(false, 6, 7, 0, 9).ok());  // the other direction
+      flushAll(display, bus);
+      ASSERT_SENT(bus, "2C 00 06 01 07 00 09 21 00 7F 22 06 06 40*64 40*64 21 00 7F 22 07 07 40*64 40*64");
     }
     // Older changes move too, and back again the last column of the window is lost
     (void)sent(bus);
@@ -801,14 +1081,14 @@ void test_content_scroll_moves_panel_and_framebuffer() {
     TEST_ASSERT_TRUE(display.getPixel(4, 20) && display.getPixel(63, 20) && !display.getPixel(0, 16));
     flushAll(display, bus);
     TEST_ASSERT_TRUE(display.getSettings().gddramSynchronized);
-    TEST_ASSERT_EQUAL_UINT32(2, bus.panel.contentScrolls);
+    TEST_ASSERT_EQUAL_UINT32(flipX ? 3 : 2, bus.panel.contentScrolls);
   }
 }
 
 void test_content_scroll_waits_for_two_frames() {
   // divide, oscillator, phase 1, phase 2, height, shortest wait with 620 kHz (310 kHz below the code 8) and one clock step
   constexpr struct { uint8_t divide, oscillator, phase1, phase2, height; uint32_t needed; } ROWS[] = {
-      {1, 8, 2, 2, 64, 24}, {1, 15, 2, 2, 64, 24}, {1, 7, 2, 2, 64, 46}, {1, 8, 15, 15, 64, 34}, {16, 8, 2, 2, 64, 355}, {1, 8, 1, 2, 16, 7}, {16, 0, 15, 15, 64, 1052}};
+      {1, 8, 2, 2, 64, 24}, {1, 15, 2, 2, 64, 24}, {1, 7, 2, 2, 64, 46}, {1, 0, 2, 2, 64, 46}, {1, 8, 15, 15, 64, 34}, {16, 8, 2, 2, 64, 355}, {1, 8, 1, 2, 16, 7}, {16, 0, 15, 15, 64, 1052}};
   for (const auto& x : ROWS) {
     PanelBus bus;
     SSD1315::Config config = panelConfig(bus);
@@ -869,6 +1149,105 @@ void test_wait_after_a_content_scroll_survives_cancel_and_begin() {
     TEST_ASSERT_TRUE(ok);
     assertPicture(display, bus);  // and nothing that is forbidden
   }
+}
+
+/// Without a clock nobody can say when the wait is over, so a blocking call that writes the GDDRAM is refused and changes nothing.
+void test_no_blocking_write_without_a_clock_after_a_content_scroll() {
+  for (uint32_t at : {60000U, 60001U, 5U, UINT32_MAX - 5U}) {
+    for (bool detached : {false, true}) {
+      PanelBus bus;
+      SSD1315::Config config = panelConfig(bus);
+      config.nowMs = nullptr;
+      SSD1315::SSD1315 display;
+      TEST_ASSERT_TRUE(display.begin(config).ok());
+      TEST_ASSERT_TRUE(display.recover().ok());  // no wait, no clock: as before
+      bus.nowMs = at;
+      TEST_ASSERT_TRUE(display.startContentScrollOperation(operationOptions(1), true, 0, 7).ok());
+      TEST_ASSERT_TRUE(display.pollOperation(at, 1).inProgress());
+      TEST_ASSERT_TRUE(display.pollOperation(at, 1).inProgress());
+      TEST_ASSERT_TRUE(display.cancelOperation().ok());
+      SSD1315::OperationResult result;
+      TEST_ASSERT_TRUE(display.takeOperationResult(result).ok());
+      (void)sent(bus);
+      if (detached) {
+        display.detach();
+        ASSERT_CODE(INVALID_CONFIG, display.begin(config));
+        ASSERT_CODE(NOT_INITIALIZED, display.recover());  // the refusal has bound nothing
+        TEST_ASSERT_TRUE(display.attach(config).ok());
+        ASSERT_CODE(INVALID_CONFIG, display.recover());
+      } else {
+        ASSERT_CODE(INVALID_CONFIG, display.recover());
+        ASSERT_CODE(INVALID_CONFIG, display.begin(config));
+      }
+      ASSERT_SENT(bus, "");
+      if (!detached) {  // a scroll without a rewrite needs no wait, one with a rewrite does
+        TEST_ASSERT_TRUE(display.startHorizontalScroll(true, 0, 7).ok());
+        (void)sent(bus);
+        ASSERT_CODE(INVALID_CONFIG, display.startHorizontalScroll(true, 0, 7));
+        ASSERT_CODE(INVALID_CONFIG, display.startVerticalScroll(true, 0, 7, SSD1315::ScrollSpeed::FRAMES_5, 1));
+        ASSERT_CODE(INVALID_CONFIG, display.startScroll(SSD1315::ScrollSetup{}));
+        ASSERT_SENT(bus, "");
+      }
+      // The same work with the time of the caller
+      TEST_ASSERT_TRUE(display.startResync(operationOptions(2)).ok());
+      while (display.pollOperation(bus.nowMs, 8).inProgress()) ++bus.nowMs;
+      takeSuccessfulOperation(display, result);
+      assertPicture(display, bus);
+      TEST_ASSERT_TRUE(display.recover().ok());
+    }
+  }
+}
+
+/// The wait has begun with a clock of 100 ms, which could show 1000 at 1099. A new binding with a finer clock begins it again.
+void test_wait_after_a_content_scroll_with_another_clock() {
+  for (uint32_t coarse : {100U, 10U, 1U}) {
+    PanelBus bus;
+    SSD1315::Config config = panelConfig(bus);
+    config.clockStepMs = coarse;
+    SSD1315::SSD1315 display;
+    TEST_ASSERT_TRUE(display.begin(config).ok());
+    bus.nowMs = 1000 + coarse - 1;  // the coarse clock shows 1000
+    TEST_ASSERT_TRUE(display.startContentScrollOperation(operationOptions(1), true, 0, 7).ok());
+    TEST_ASSERT_TRUE(display.pollOperation(1000, 1).inProgress());
+    TEST_ASSERT_TRUE(display.pollOperation(1000, 1).inProgress());
+    TEST_ASSERT_TRUE(display.cancelOperation().ok());
+    bus.nowMs += 1;
+    config.clockStepMs = coarse == 1 ? 100 : 1;
+    config.clearOnBegin = false;
+    TEST_ASSERT_TRUE((display.detach(), display.begin(config)).ok());
+    TEST_ASSERT_TRUE(display.requestFlush().ok());
+    TEST_ASSERT_TRUE(display.waitFlush(bus.nowMs).ok());
+    assertPicture(display, bus);
+  }
+}
+
+void test_content_scroll_needs_the_rewrite_after_a_stop() {
+  PanelBus bus;
+  SSD1315::SSD1315 display;
+  TEST_ASSERT_TRUE(display.begin(panelConfig(bus)).ok());
+  display.drawText(0, 0, "abc");
+  flushAll(display, bus);
+  TEST_ASSERT_TRUE(display.startHorizontalScroll(true, 0, 7).ok());
+  TEST_ASSERT_TRUE(display.stopScroll().ok());
+  (void)sent(bus);
+  const auto refused = [&] {
+    ASSERT_CODE(STATE_ERROR, display.scrollContent(true, 0, 7));
+    ASSERT_CODE(STATE_ERROR, display.startContentScrollOperation(operationOptions(1), true, 0, 7));
+    TEST_ASSERT_EQUAL_size_t(std::string::npos, sent(bus).find("2D"));
+  };
+  refused();
+  TEST_ASSERT_TRUE(display.startFlush(operationOptions(2)).ok());
+  for (int poll = 0; poll < 20; ++poll) TEST_ASSERT_TRUE(display.pollOperation(bus.nowMs, 1, 64).inProgress());
+  TEST_ASSERT_TRUE(display.cancelOperation().ok());  // only a part of the frame
+  SSD1315::OperationResult result;
+  TEST_ASSERT_TRUE(display.takeOperationResult(result).ok());
+  refused();
+  display.clearDirty();
+  refused();
+  display.markAllDirty();
+  flushAll(display, bus);
+  TEST_ASSERT_TRUE(display.scrollContent(true, 0, 7).ok());
+  flushAll(display, bus);
 }
 
 void test_content_scroll_refusals_and_failures() {
@@ -1028,8 +1407,7 @@ void test_random_calls_and_faults_keep_the_model_true() {
       if (!s.controlStateDirty && s.initialized) {
         const FakePanel& p = bus.panel;
         TEST_ASSERT_TRUE(p.inverse == s.invert && p.contrast == s.contrast && p.remap == s.flipX && p.scanDown == s.flipY && p.scrolls == s.scrollActive);
-        // an initialization on its way has already reset some of these
-        if (d.getOperationProgress().state != SSD1315::OperationState::ACTIVE) TEST_ASSERT_TRUE(p.zoom == s.zoom && p.fade == s.fade && p.top == s.verticalScrollTop && p.rows == s.verticalScrollRows && p.allOn == s.allPixelsOn);
+        TEST_ASSERT_TRUE(p.zoom == s.zoom && p.fade == s.fade && p.top == s.verticalScrollTop && p.rows == s.verticalScrollRows && p.allOn == s.allPixelsOn);
         if (s.panelPowerState != SSD1315::PanelPowerState::UNKNOWN && !s.flushing) TEST_ASSERT_TRUE(p.isOn == (s.panelPowerState != SSD1315::PanelPowerState::OFF));
       }
       if (s.gddramSynchronized && !s.scrollActive) {
@@ -1062,16 +1440,28 @@ void runPanelTests() {
   RUN_TEST(test_flush_that_ends_without_a_transfer_is_no_transport_failure);
   RUN_TEST(test_refused_flush_request_changes_nothing);
   RUN_TEST(test_flush_off_the_panel_leaves_a_failed_window);
+  RUN_TEST(test_edit_after_a_discard_is_no_retry_data);
+  RUN_TEST(test_discard_counts_only_for_its_own_flush);
+  RUN_TEST(test_empty_flush_that_ends_early_shows_its_error);
+  RUN_TEST(test_hidden_ids_do_not_refuse_an_id_of_the_caller);
+  RUN_TEST(test_rectangle_outside_of_the_ram_window);
+  RUN_TEST(test_why_next_page_returned_false);
   RUN_TEST(test_current_page_is_always_a_page);
   RUN_TEST(test_panel_is_modeled_off_after_the_first_command_of_an_initialization);
   RUN_TEST(test_expired_limits_stay_expired_for_49_days);
   RUN_TEST(test_deadline_at_the_first_poll);
   RUN_TEST(test_waits_in_clock_steps);
+  RUN_TEST(test_longest_times_end_with_every_clock_step);
+  RUN_TEST(test_time_left_never_grows);
+  RUN_TEST(test_coarse_clock_is_not_a_stalled_one);
   RUN_TEST(test_scroll_with_every_setting);
   RUN_TEST(test_scroll_on_a_panel_with_fewer_columns);
   RUN_TEST(test_content_scroll_moves_panel_and_framebuffer);
   RUN_TEST(test_content_scroll_waits_for_two_frames);
   RUN_TEST(test_wait_after_a_content_scroll_survives_cancel_and_begin);
+  RUN_TEST(test_no_blocking_write_without_a_clock_after_a_content_scroll);
+  RUN_TEST(test_wait_after_a_content_scroll_with_another_clock);
+  RUN_TEST(test_content_scroll_needs_the_rewrite_after_a_stop);
   RUN_TEST(test_content_scroll_refusals_and_failures);
   RUN_TEST(test_two_panels_do_not_touch_each_other);
   RUN_TEST(test_random_calls_and_faults_keep_the_model_true);

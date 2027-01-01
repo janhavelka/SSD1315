@@ -329,9 +329,11 @@ setup APIs, then calls
 `OperationOptions` carries a nonzero request ID that differs from the preceding
 admitted ID, plus an optional absolute deadline at most `INT32_MAX` ms ahead.
 The first poll makes a time limit of this deadline. A deadline that is not ahead
-at the first poll ends the operation with `TIMEOUT` and no I2C. The last poll may
-come up to 49.6 days after the first one, and a clock that goes back by up to one
-minute counts as a clock that stands still.
+at the first poll ends the operation with `TIMEOUT` and no I2C. Do this first poll
+less than 24.8 days (2^31 ms) after the deadline: later the same number means a
+time that is still to come. Cancel an operation that you no longer want. The last
+poll may come up to 49.6 days after the first one, and a clock that goes back by up
+to one minute counts as a clock that stands still.
 `OperationProgress` exposes phase, transport-outcome effect
 certainty, command-confirmed modeled power, bytes, chunks, and callback count.
 The deadline bounds transport attempts: after a confirmed `DISPLAY_ON`, the
@@ -656,13 +658,17 @@ if (st.ok()) {
 The new column is empty in the framebuffer and dirty. With `flipX` or with older
 unsent changes the driver sends the whole pages, because the data sheet does not
 say how the segment remap changes this scroll. After the command the chip needs
-two frames before its RAM can be used again. The driver takes the longest time
-that the data sheet allows for the configured clock, about 24 ms with the
-default. This wait also holds the next flush after `cancelOperation()`,
-`detach()` or `begin()` with the same object.
+two frames before its RAM can be used again. The driver takes two frames of the
+slowest oscillator, about 24 ms with the default. The data sheet gives this
+number only for `oscFrequency` 8. For 0 to 7 the driver assumes at least half of
+it, so look at the panel when you use them. The wait also holds the next flush
+after `cancelOperation()`, `detach()` or `begin()` with the same object.
 
 A content scroll needs the full framebuffer, a panel that is on and no running
-scroll. `scrollContent()` needs `Config::nowMs`.
+scroll. After `stopScroll()` flush the whole frame first, before that it returns
+`STATE_ERROR`. `scrollContent()` needs `Config::nowMs`. So do the other blocking
+calls that write the RAM while this wait is not over, for example `recover()`:
+without a clock they return `INVALID_CONFIG`.
 
 ### Panel Control Dirty State
 
@@ -739,7 +745,9 @@ NACK, timeout, or bus error is ambiguous and invalidates modeled control, power,
 and the complete-GDDRAM baseline. Direct wake is rejected until resync.
 Use `scrollContent()` for `SCROLL_RIGHT_ONE_COL` (`0x2C`) and
 `SCROLL_LEFT_ONE_COL` (`0x2D`). After a raw write of them the driver does not wait
-for the two frames and its framebuffer does not move.
+for the two frames and its framebuffer does not move. Before and after each raw
+command the caller keeps the times that the chip needs, also after a typed content
+scroll.
 
 ## Chip Functions
 
@@ -749,7 +757,7 @@ them. The header table at the `SSD1315` class lists all calls that write.
 
 | Command | Chip function | Calls |
 | --- | --- | --- |
-| 00h-1Fh, B0h-B7h | Pointers of the page addressing mode | No call: the windows 21h and 22h reach every byte. |
+| 00h-0Fh, 10h-17h, B0h-B7h | Pointers of the page addressing mode | No call: the windows 21h and 22h reach every byte. |
 | 20h | Memory addressing mode | No call: every initialization selects the horizontal mode, which needs the fewest commands. |
 | 21h, 22h | Column and page window of a transfer | `startFlush()`, `requestFlush()`, `requestFlushRect()` |
 | 23h | Fade out and blinking, 16 intervals | `setFadeMode()` |
@@ -794,9 +802,17 @@ if (!st.ok()) {
 ```
 
 The legacy `nextPage()` compatibility iterator returns `bool`; `false` means
-either completion or failure. Only after a failure `getFlushStatus().lastError`
-holds an error or `isPageIterating()` is still true. `lastError()` keeps the last
-error until `clearLastError()`, also over a good retry. Memory-only drawing helpers clip or ignore invalid
+either completion or failure. To tell them apart call `clearLastError()` before
+`nextPage()`. After `false`:
+
+- `isPageIterating()` is true: the transfer failed, `getFlushStatus().lastError`
+  holds the reason.
+- Otherwise, `lastError()` holds an error: the window was refused before its first
+  transfer.
+- Otherwise the picture is complete.
+
+`lastError()` keeps an old error until `clearLastError()`, also over a good retry.
+Memory-only drawing helpers clip or ignore invalid
 coordinates as documented in their Doxygen contracts.
 
 Error codes:

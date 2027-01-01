@@ -16,7 +16,8 @@ later removed. Use [README.md](README.md) for current contracts and
 - Content scroll by one column (`0x2C`, `0x2D`): `startContentScrollOperation()`
   and the blocking `scrollContent()`. The framebuffer moves with the panel, and
   the driver keeps the wait of two frames that the data sheet asks for, also
-  after a cancel and a new `begin()`.
+  after a cancel and a new `begin()`. Below `oscFrequency` 8 the data sheet gives no
+  lowest frequency, there the length of this wait is an assumption.
 - `startScrollOperation()` and `startScroll()` with a `ScrollSetup`: every setting
   of the chip, so also a scroll without a horizontal step, a range of columns and
   a scroll on a panel with fewer than 128 columns. The four calls that exist keep
@@ -37,6 +38,10 @@ later removed. Use [README.md](README.md) for current contracts and
   because its start can lie inside of a step. With the default it is 1 ms longer.
 - A deadline of an operation counts as a time limit from the first poll on. A
   deadline that is not ahead at this poll still ends the operation with `TIMEOUT`.
+  This needs a first poll less than 24.8 days after the deadline.
+- A wait or limit in `Config` above 2^32 ms less two minutes counts as this time.
+- A blocking call waits longer for the next step of its clock before it ends with
+  `TIMEOUT`: at least 2000 polls per ms of `clockStepMs`.
 - Reject a nonzero `startLine` for panels shorter than 64 rows with
   `INVALID_CONFIG` before I2C because it exposes unbuffered RAM rows.
   Use zero on shorter panels. A 64-row panel still accepts 0..63.
@@ -65,18 +70,24 @@ later removed. Use [README.md](README.md) for current contracts and
 
 - A time limit that has passed stays passed: a deadline looked valid again when
   the next poll came more than 24.8 days later. A clock that goes back by up to
-  one minute no longer ends a wait or a limit at once.
+  one minute no longer ends a wait or a limit at once, and does not give a transfer
+  more time than is left.
+- A flush operation that had nothing to send and ends by its deadline or by
+  `cancelOperation()` shows this in `getFlushStatus().lastError`.
+- The hidden request IDs of the blocking calls no longer refuse an ID of the caller.
 - A flush that ends before its first transfer no longer counts as a failure of the
   transport, so it cannot report `OFFLINE`.
 - `currentPage` of a flush stays 0..7. It was 8 after a flush that ended on page 7.
 - During an initialization of a running panel, `panelPowerState()` and
-  `isSleeping()` show that the panel is off as soon as it has taken the command.
+  `isSleeping()` show that the panel is off as soon as it has taken the command,
+  and `getSettings().allPixelsOn` that this mode is off.
 - A refused flush request changes nothing: `requestFlushRect()` no longer marks its
   rectangle, and the counters and the result of the last flush stay.
 - Fix missing pixels in circle outlines and fills. Circles with a radius of
   2 pixels or more look different.
 - Let `clearDirtyIfIdle()` and `firstPage()` accept new edits after
-  `clearDirty()` discards data from a failed or cancelled flush.
+  `clearDirty()` discards data from a failed or cancelled flush, also if
+  `clearDirty()` comes while this flush still runs.
 - Keep completed page windows ready for `nextPage()` after empty flush
   requests so the driver does not send the same window twice.
 - Treat a scroll as running if activation ends with a timeout, data NACK or

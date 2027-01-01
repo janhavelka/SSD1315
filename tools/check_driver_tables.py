@@ -46,7 +46,7 @@ WRITE_ROOTS = ("_config.i2cWrite(", "_startOperation(", "_requestFlushInternal("
 # Appendix IV of the SSD1315 data sheet Rev 1.1, read independently of the README:
 # command and the call that must stand in the row. None: there is no call for it.
 CHIP_FUNCTIONS = {
-    "00h-1Fh, B0h-B7h": None,
+    "00h-0Fh, 10h-17h, B0h-B7h": None,
     "20h": None,
     "21h, 22h": "startFlush",
     "23h": "setFadeMode",
@@ -219,6 +219,7 @@ def main() -> int:
         must_find("README.md", zoom, "", "missing ['D6h']")
         must_find("README.md", zoom, "| D6h | Zoom | `setFlipX()` |\n", "setZoom() is missing")
         must_find("README.md", zoom, "| D6h | Zoom | `setZoom()`, `noSuchCall()` |\n", "['noSuchCall']")
+        must_find("README.md", r"^\| 00h-0Fh, 10h-17h, ", "| 00h-1Fh, ", "unknown ['00h-1Fh, B0h-B7h']")
         must_find("README.md", r"^\| RES# .*\n", "| RES# | Reset | the board |\n", "nor a reason")
         must_find(SOURCE, r"^void SSD1315::setUserPageCount\(", "void SSD1315::other(",
                   "definition: ['setUserPageCount']")

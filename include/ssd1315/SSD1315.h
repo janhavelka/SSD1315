@@ -262,7 +262,10 @@ const char* toString(PanelPowerState state);
  *
  * Times. A limit counts from the first poll of its operation or flush. The last
  * poll may come up to 49.6 days (2^32 ms less one minute) after the first one. A
- * clock that goes back by up to one minute counts as a clock that stands still.
+ * clock that goes back by up to one minute counts as a clock that stands still. A
+ * configured wait or limit above 2^32 ms less two minutes counts as this time.
+ * Do the first poll of an operation with a deadline less than 24.8 days (2^31 ms)
+ * after the deadline: later the same number means a time that is still to come.
  * A direct call takes at most its number of callbacks times Config::i2cTimeoutMs.
  *
  * @warning Instances are not internally thread-safe. Externally serialize all
@@ -500,7 +503,11 @@ class SSD1315 {
    *       waits for the rest of it.
    * @note Needs the full framebuffer (UNSUPPORTED in page-buffer mode), a modeled
    *       panel that is ON (PANEL_NOT_READY), no active scroll (STATE_ERROR) and
-   *       Config::maxWriteBytes >= 8.
+   *       Config::maxWriteBytes >= 8. After the stop of a continuous scroll it
+   *       returns STATE_ERROR until a flush has written the whole frame, it does
+   *       not write the frame itself.
+   * @note The two frames are those of the slowest oscillator. Below
+   *       Config::oscFrequency 8 this is an assumption, see there.
    */
   Status startContentScrollOperation(const OperationOptions& options, bool left,
                                      uint8_t startPage, uint8_t endPage,
@@ -604,6 +611,9 @@ class SSD1315 {
    *       and explicitly wake before presenting the first frame.
    * @note No hidden probe is performed. A transport address NACK remains an
    *       initialization result and the validated binding is retained.
+   * @note With clearOnBegin=true and a full buffer it returns INVALID_CONFIG before
+   *       I2C if Config::nowMs is missing and displayOnDelayMs is not 0, or the
+   *       wait after a content scroll with this object is not over.
    * @note Resets runtime effects and the scroll area as in startInitialize().
    * @note Scroll history covers one object and one panel with unchanged width
    *       and height. If the MCU resets, you replace the object or you bind it
@@ -718,6 +728,9 @@ class SSD1315 {
    *       It performs no hidden ACK probe, retry, recovery, or bus reset.
    * @note Its callback/time bound matches begin(clearOnBegin=true): at most
    *       18 + N*(2+width) callbacks plus displayOnDelayMs.
+   * @note Returns INVALID_CONFIG before I2C if Config::nowMs is missing and
+   *       displayOnDelayMs is not 0, or the wait after a content scroll is not
+   *       over. startResync() with pollOperation() needs no clock callback.
    * @note Requires full-buffer mode; page-buffer mode returns UNSUPPORTED.
    *       Runtime fade/blink, zoom and scroll-area settings reset as in
    *       startInitialize(); reapply them explicitly after successful recovery.
@@ -764,6 +777,8 @@ class SSD1315 {
   /**
    * @brief Get most recent error status.
    * @return Last error, or Ok() if none.
+   * @note A cancelled operation is no error: takeOperationResult() shows it, and
+   *       getFlushStatus().lastError too if it was a flush or had begun to flush.
    */
   Status lastError() const { return _lastError; }
 
@@ -885,6 +900,8 @@ class SSD1315 {
    * @note Raw passthrough does not validate arbitrary command sequences.
    *       Use documented SSD1315 command encodings only.
    * @note For an attempted transfer, success and failure follow sendCommand().
+   * @note The raw calls know no waits. The caller keeps the times of the chip
+   *       before and after them, also the two frames after startContentScrollOperation().
    */
   Status sendCommandList(const uint8_t* cmds, size_t len);
 
@@ -1637,6 +1654,9 @@ class SSD1315 {
    * @return Status Ok on success.
    * @note Blocking form of startScrollOperation() with the limits of
    *       startVerticalScroll().
+   * @note startHorizontalScroll(), startVerticalScroll() and this call return
+   *       INVALID_CONFIG before I2C if they must write the frame, Config::nowMs is
+   *       missing and the wait after a content scroll is not over.
    */
   Status startScroll(const ScrollSetup& setup);
 
@@ -1867,6 +1887,8 @@ class SSD1315 {
   Status _validateScroll(OperationKind kind, const ScrollSetup& setup) const;
   Status _startScrollOperation(OperationKind kind, const OperationOptions& options,
                                const ScrollSetup& setup);
+  Status _runBlockingScroll(OperationKind kind, const ScrollSetup& setup);
+  bool _lacksClock(const Config& config, bool waits) const;
   void _moveContent();
   bool _gddramRests(uint32_t nowMs);
   Status _sendInitStep(uint8_t step);
@@ -1933,6 +1955,7 @@ class SSD1315 {
   bool     _flushStarted = false;  // True once _flushStartMs is valid
   bool     _flushAccounted = false; // True once terminal state updated health
   bool     _flushRetryPending = false; // Failed or cancelled data still retained
+  bool     _flushDiscarded = false; // clearDirty() came during this flush
   Status _lastError{};
   uint32_t _flushBytesCompleted = 0;
   uint16_t _flushDataChunkCount = 0;
@@ -1944,8 +1967,9 @@ class SSD1315 {
   bool _operationResultReady = false;
   uint32_t _lastOperationRequestId = 0;
   uint8_t _initStep = 0;
-  bool _operationPolled = false;     ///< True once the two times below are valid.
+  bool _operationPolled = false;     ///< True once the times below are valid.
   uint32_t _operationStartMs = 0;    ///< Time of the first poll.
+  uint32_t _operationElapsedMs = 0;  ///< Longest time seen since then.
   uint32_t _operationLimitMs = 0;    ///< From the first poll to the deadline.
   uint32_t _operationDelayStartMs = 0;
   bool _operationDelayStarted = false;

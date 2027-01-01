@@ -34,8 +34,9 @@ struct FakePanel {
     first[0] = first[1] = at[0] = at[1] = 0, last[0] = 127, last[1] = 7;
     rests = false;
   }
-  /// Two frames of this panel at its slowest oscillator, section 6.3 and table 9-1: FOSC / (D * K * MUX), at least 620 kHz.
-  double twoFramesMs() const { return 2.0 * ((clock & 15) + 1) * (2 * ((precharge & 15) + (precharge >> 4)) + 99) * (mux + 1) / 620.0; }
+  /// Two frames of this panel at its slowest oscillator, section 6.3 and table 9-1: FOSC / (D * K * MUX), at least 620 kHz with the code 8.
+  /// The data sheet has no number for the codes below. The half is the assumption of the driver and proves nothing about a real panel.
+  double twoFramesMs() const { return 2.0 * ((clock & 15) + 1) * (2 * ((precharge & 15) + (precharge >> 4)) + 99) * (mux + 1) / (clock >> 4 < 8 ? 310.0 : 620.0); }
   bool lit(int x, int y) const { return ((ram[y / 8][x] >> (y % 8)) & 1) != 0; }
 
   /// One write on the bus without the address. The caller has compared the address.
@@ -112,7 +113,7 @@ struct FakePanel {
     }
   }
   void command(const uint8_t* c) {
-    const uint8_t a = c[1];
+    const uint8_t a = argumentsOf(c[0]) > 0 ? c[1] : 0;
     switch (c[0]) {
       case 0x20: a > 2 ? forbid("addressing mode", a) : void(mode = a); break;
       case 0x21: window(0, c, 127); break;

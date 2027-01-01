@@ -5,6 +5,7 @@
 
 #include "ssd1315/SSD1315.h"
 
+#include <algorithm>
 #include <new>       // std::nothrow
 #include <string.h>  // memset
 
@@ -238,6 +239,8 @@ bool isControlStateUncertainError(const Status& st) {
 
 constexpr uint32_t MAX_CLOCK_STEP_BACK_MS = 60000;
 constexpr uint32_t MAX_CLOCK_STEP_MS = 100;
+/// A longer wait or limit counts as this one. One minute is left to see it, then the clock looks like one that went back.
+constexpr uint32_t LONGEST_TIME_MS = UINT32_MAX - 2u * MAX_CLOCK_STEP_BACK_MS;
 
 uint32_t saturatedAdd(uint32_t a, uint32_t b) {
   const uint32_t room = UINT32_MAX - a;
@@ -260,25 +263,51 @@ uint32_t elapsedMs(uint32_t nowMs, uint32_t startMs) {
 /// A wait in whole clock steps, and one step more because the start lies inside of a step.
 bool waitIsOver(uint32_t nowMs, uint32_t startMs, uint32_t waitMs, uint32_t stepMs) {
   const uint64_t needed = ((static_cast<uint64_t>(waitMs) + stepMs - 1u) / stepMs + 1u) * stepMs;
-  const uint64_t longest = UINT32_MAX - MAX_CLOCK_STEP_BACK_MS;
-  return elapsedMs(nowMs, startMs) >= (needed < longest ? needed : longest);
+  return elapsedMs(nowMs, startMs) >= std::min<uint64_t>(needed, LONGEST_TIME_MS);
 }
 
 /// Two frames of the slowest panel: FFRM = FOSC / (D * K * MUX) and K = phase 1 + phase 2 + 99, a phase code is 2 clocks.
-/// FOSC is at least 620 kHz with the code 8. Nothing is said about smaller codes, so half of it is taken.
+/// FOSC is at least 620 kHz with the code 8. The data sheet gives no number for smaller codes: half of it is an assumption.
 uint32_t twoFramesMs(const Config& config) {
   const uint32_t clocksPerRow = 2u * (config.prechargePhase1 + config.prechargePhase2) + 99u;
   const uint32_t oscillatorKhz = config.oscFrequency >= 8 ? 620u : 310u;
   return 2u * config.clockDivide * clocksPerRow * config.height / oscillatorKhz + 1u;
 }
 
-uint32_t waitFlushStallGuardIterations(uint32_t timeoutMs, uint32_t i2cTimeoutMs) {
-  static constexpr uint32_t MAX_STALLED_ITERATIONS = 8192;
-  uint32_t budget = saturatedAdd(timeoutMs, i2cTimeoutMs);
-  budget = saturatedMul(budget, 4u);
-  budget = saturatedAdd(budget, 16u);
-  if (budget < 32u) return 32u;
-  return budget > MAX_STALLED_ITERATIONS ? MAX_STALLED_ITERATIONS : budget;
+/// Polls at the same time after which a clock counts as stalled: at least one clock step of polls that take 0.5 us.
+uint32_t stallGuardPolls(uint32_t timeoutMs, const Config& config) {
+  static constexpr uint32_t MAX_STALLED_POLLS = 8192;
+  static constexpr uint32_t POLLS_PER_MS = 2000;
+  const uint32_t budget = saturatedAdd(
+      saturatedMul(saturatedAdd(timeoutMs, config.i2cTimeoutMs), 4u), 16u);
+  return std::max(std::min(budget, MAX_STALLED_POLLS), POLLS_PER_MS * config.clockStepMs);
+}
+
+ScrollSetup scrollSetup(bool left, uint8_t startPage, uint8_t endPage,
+                        ScrollSpeed speed, uint8_t verticalOffset) {
+  ScrollSetup setup;
+  setup.left = left;
+  setup.startPage = startPage;
+  setup.endPage = endPage;
+  setup.speed = speed;
+  setup.verticalOffset = verticalOffset;
+  return setup;
+}
+
+ScrollSetup contentSetup(bool left, uint8_t startPage, uint8_t endPage,
+                         uint8_t startColumn, uint8_t endColumn) {
+  ScrollSetup setup;
+  setup.left = left;
+  setup.startPage = startPage;
+  setup.endPage = endPage;
+  setup.startColumn = startColumn;
+  setup.endColumn = endColumn;
+  return setup;
+}
+
+OperationKind scrollKind(const ScrollSetup& setup) {
+  return setup.verticalOffset == 0 ? OperationKind::HORIZONTAL_SCROLL
+                                   : OperationKind::VERTICAL_SCROLL;
 }
 
 static constexpr size_t FLUSH_DATA_CHUNK_BYTES = 128;
@@ -615,6 +644,7 @@ void SSD1315::_resetRuntimeState() {
   _flushStarted = false;
   _flushAccounted = false;
   _flushRetryPending = false;
+  _flushDiscarded = false;
   _lastError = Ok();
   _flushBytesCompleted = 0;
   _flushDataChunkCount = 0;
@@ -627,6 +657,7 @@ void SSD1315::_resetRuntimeState() {
   _initStep = 0;
   _operationPolled = false;
   _operationStartMs = 0;
+  _operationElapsedMs = 0;
   _operationLimitMs = 0;
   _operationDelayStartMs = 0;
   _operationDelayStarted = false;
@@ -812,6 +843,7 @@ Status SSD1315::attach(const Config& config) {
   if (_config.offlineThreshold == 0) {
     _config.offlineThreshold = 1;
   }
+  _gddramRestStarted = false;  // The new binding can have another clock.
   _buffer = candidateBuffer;
   _ownsBuffer = candidateOwnsBuffer;
   _totalPages = static_cast<uint8_t>(_config.height / 8u);
@@ -885,6 +917,9 @@ Status SSD1315::_startOperation(OperationKind kind,
   }
   if (content && _scrollActive) {
     return Error(Err::STATE_ERROR, "scroll active; stop scroll first");
+  }
+  if (content && _scrollRewriteRequired) {
+    return Error(Err::STATE_ERROR, "content scroll requires a complete frame rewrite");
   }
   if (content && _panelPowerState != PanelPowerState::ON) {
     return Error(Err::PANEL_NOT_READY, "content scroll requires a panel that is on");
@@ -1002,43 +1037,27 @@ Status SSD1315::_startScrollOperation(OperationKind kind,
 Status SSD1315::startHorizontalScrollOperation(
     const OperationOptions& options, bool left, uint8_t startPage,
     uint8_t endPage, ScrollSpeed speed) {
-  ScrollSetup setup;
-  setup.left = left;
-  setup.startPage = startPage;
-  setup.endPage = endPage;
-  setup.speed = speed;
-  return _startScrollOperation(OperationKind::HORIZONTAL_SCROLL, options, setup);
+  return _startScrollOperation(OperationKind::HORIZONTAL_SCROLL, options,
+                               scrollSetup(left, startPage, endPage, speed, 0));
 }
 
 Status SSD1315::startVerticalScrollOperation(
     const OperationOptions& options, bool left, uint8_t startPage,
     uint8_t endPage, ScrollSpeed speed, uint8_t verticalOffset) {
-  ScrollSetup setup;
-  setup.left = left;
-  setup.startPage = startPage;
-  setup.endPage = endPage;
-  setup.speed = speed;
-  setup.verticalOffset = verticalOffset;
-  return _startScrollOperation(OperationKind::VERTICAL_SCROLL, options, setup);
+  return _startScrollOperation(OperationKind::VERTICAL_SCROLL, options,
+                               scrollSetup(left, startPage, endPage, speed, verticalOffset));
 }
 
 Status SSD1315::startScrollOperation(const OperationOptions& options,
                                      const ScrollSetup& setup) {
-  return _startScrollOperation(setup.verticalOffset == 0 ? OperationKind::HORIZONTAL_SCROLL
-                                                        : OperationKind::VERTICAL_SCROLL,
-                               options, setup);
+  return _startScrollOperation(scrollKind(setup), options, setup);
 }
 
 Status SSD1315::startContentScrollOperation(
     const OperationOptions& options, bool left, uint8_t startPage,
     uint8_t endPage, uint8_t startColumn, uint8_t endColumn) {
-  ScrollSetup setup;
-  setup.left = left;
-  setup.startPage = startPage;
-  setup.endPage = endPage;
-  setup.startColumn = startColumn;
-  setup.endColumn = endColumn;
-  return _startScrollOperation(OperationKind::CONTENT_SCROLL, options, setup);
+  return _startScrollOperation(OperationKind::CONTENT_SCROLL, options,
+                               contentSetup(left, startPage, endPage, startColumn, endColumn));
 }
 
 Status SSD1315::_sendInitStep(uint8_t step) {
@@ -1109,11 +1128,26 @@ Status SSD1315::_pollInitializePhase() {
                                   st, _operation.transactionCount > 1));
   }
   _operation.effect = EffectState::PARTIAL;
-  if (_initStep == 0) {
-    _sleeping = true;
-    _panelPowerState = PanelPowerState::OFF;
-    _powerState = PowerState::OFF;
-    _operation.power = _panelPowerState;
+  switch (_initStep) {  // what the panel has taken with this step
+    case 0:
+      _sleeping = true;
+      _panelPowerState = PanelPowerState::OFF;
+      _powerState = PowerState::OFF;
+      _operation.power = _panelPowerState;
+      break;
+    case 14:
+      _allPixelsOn = false;
+      _fade = 0;
+      break;
+    case 15:
+      _zoom = false;
+      break;
+    case 16:
+      _verticalScrollTop = 0;
+      _verticalScrollRows = _config.height;
+      break;
+    default:
+      break;
   }
   ++_initStep;
   if (_initStep < INIT_STEP_COUNT) {
@@ -1121,11 +1155,6 @@ Status SSD1315::_pollInitializePhase() {
   }
 
   _initialized = true;
-  _allPixelsOn = false;
-  _verticalScrollTop = 0;
-  _verticalScrollRows = _config.height;
-  _zoom = false;
-  _fade = 0;
   _clearControlStateDirty();
   _gddramSynchronized = false;
   markAllDirty();
@@ -1202,6 +1231,8 @@ Status SSD1315::_failOperation(const Status& status, EffectState effect,
     // The resync flush completed successfully. A later DISPLAY_ON failure or
     // cancellation belongs to panel control, not to the finished data job.
     _flushAccounted = true;
+  } else if (_operation.kind == OperationKind::FLUSH && !_pageIterationOwnsFlushResult()) {
+    _flushError = status;  // It had nothing to send and ended before its first poll.
   }
   _operation.phase = OperationPhase::COMPLETE;
   _operation.state = state;
@@ -1266,6 +1297,7 @@ Status SSD1315::pollOperation(uint32_t nowMs, uint8_t maxTransactions,
     // that is half the clock range or more ahead lies in the past.
     _operationPolled = true;
     _operationStartMs = nowMs;
+    _operationElapsedMs = 0;
     _operationLimitMs = _operationOptions.deadlineMs - nowMs;
     if (_operationLimitMs > static_cast<uint32_t>(INT32_MAX)) _operationLimitMs = 0;
   }
@@ -1294,15 +1326,16 @@ Status SSD1315::pollOperation(uint32_t nowMs, uint8_t maxTransactions,
   if (_operationOptions.useDeadline && maxTransactions > 1u) {
     maxTransactions = 1u;
   }
-  const uint32_t elapsed = elapsedMs(nowMs, _operationStartMs);
-  if (_operationOptions.useDeadline && elapsed >= _operationLimitMs) {
+  // The budget never grows again when the clock goes back.
+  _operationElapsedMs = std::max(_operationElapsedMs, elapsedMs(nowMs, _operationStartMs));
+  if (_operationOptions.useDeadline && _operationElapsedMs >= _operationLimitMs) {
     return _terminateOperation(
         Error(Err::TIMEOUT, "operation deadline expired"),
         OperationState::TIMED_OUT);
   }
   _transportTimeoutMs = _config.i2cTimeoutMs;
   if (_operationOptions.useDeadline) {
-    const uint32_t remainingMs = _operationLimitMs - elapsed;
+    const uint32_t remainingMs = _operationLimitMs - _operationElapsedMs;
     if (remainingMs < _transportTimeoutMs) {
       _transportTimeoutMs = remainingMs;
     }
@@ -1702,9 +1735,9 @@ Status SSD1315::_runBlockingOperation(OperationKind kind) {
                  "resync requires a full framebuffer");
   }
   if (kind == OperationKind::RESYNC &&
-      _config.displayOnDelayMs != 0 && _config.nowMs == nullptr) {
+      _lacksClock(_config, _config.displayOnDelayMs != 0)) {
     return Error(Err::INVALID_CONFIG,
-                 "blocking display-on requires nowMs callback");
+                 "blocking resync requires nowMs callback");
   }
 
   return _runBlockingAdmittedOperation(_startOperation(kind, _nextCompatibilityOptions()));
@@ -1726,9 +1759,8 @@ Status SSD1315::_runBlockingAdmittedOperation(const Status& started) {
 
   uint32_t lastNowMs = _nowMs();
   uint32_t stalledIterations = 0;
-  const uint32_t maxStalledIterations = waitFlushStallGuardIterations(
-      saturatedAdd(_config.displayOnDelayMs, _config.flushTimeoutMs),
-      _config.i2cTimeoutMs);
+  const uint32_t maxStalledIterations = stallGuardPolls(
+      saturatedAdd(_config.displayOnDelayMs, _config.flushTimeoutMs), _config);
   while (_operationActive()) {
     const OperationPhase phaseBefore = _operation.phase;
     const uint16_t transactionsBefore = _operation.transactionCount;
@@ -1770,6 +1802,7 @@ Status SSD1315::_runBlockingAdmittedOperation(const Status& started) {
                            "blocking operation lost terminal result")
                    : st;
   }
+  _lastOperationRequestId = 0;  // The caller does not know this ID, so it must not refuse one of his.
   return result.status;
 }
 
@@ -1796,9 +1829,9 @@ Status SSD1315::begin(const Config& config) {
   const bool candidatePageBuffer =
       config.pageBufferPages < candidateTotalPages;
   const bool willResync = config.clearOnBegin && !candidatePageBuffer;
-  if (willResync && config.displayOnDelayMs != 0 && config.nowMs == nullptr) {
+  if (willResync && _lacksClock(config, config.displayOnDelayMs != 0)) {
     return Error(Err::INVALID_CONFIG,
-                 "blocking display-on requires nowMs callback");
+                 "blocking resync requires nowMs callback");
   }
 
   Status attachStatus = attach(config);
@@ -2117,7 +2150,9 @@ Status SSD1315::pollFlush(uint32_t nowMs, uint8_t maxInstructions,
 void SSD1315::_recordFlushError(const Status& st) {
   _flushError = st;
   _flushState = FlushState::ERROR;
-  _flushRetryPending = isDirty();
+  // After clearDirty() only the edits that came later are dirty. A full buffer is different:
+  // there a flush without a baseline marks the whole frame for the retry.
+  _flushRetryPending = isDirty() && !(_flushDiscarded && isPageBufferMode());
 }
 
 Status SSD1315::_failFlush(const Status& st) {
@@ -2214,7 +2249,7 @@ Status SSD1315::_pollFlushInternal(uint32_t nowMs, uint8_t maxInstructions,
 
   // Check timeout
   if (_config.flushTimeoutMs > 0) {
-    if (elapsedMs(nowMs, _flushStartMs) >= _config.flushTimeoutMs) {
+    if (elapsedMs(nowMs, _flushStartMs) >= std::min(_config.flushTimeoutMs, LONGEST_TIME_MS)) {
       return _failFlush(Error(Err::TIMEOUT, "flush timeout"));
     }
   }
@@ -2457,6 +2492,7 @@ Status SSD1315::_requestFlushInternal() {
   _flushStarted = false;  // Timer latches on first tick()/pollFlush() caller timestamp.
   _flushAccounted = false;
   _flushRetryPending = false;
+  _flushDiscarded = false;
   _flushError = Ok();
 
   return Ok();
@@ -2483,7 +2519,9 @@ Status SSD1315::requestFlushRect(int16_t x, int16_t y, int16_t w, int16_t h) {
     }
     return Ok();
   }
-  const Status refusal = _flushRefusal(true);
+  const int32_t firstRow = pageBufferYOffset();  // a rectangle outside of the RAM window changes nothing
+  const bool resident = y1 >= firstRow && y0 < firstRow + _config.pageBufferPages * 8;
+  const Status refusal = _flushRefusal(resident);
   if (!refusal.ok()) return refusal;  // before the rectangle counts as changed
   markDirtyRect(x, y, w, h);
   return requestFlush();
@@ -2547,15 +2585,16 @@ Status SSD1315::waitFlush(uint32_t nowMs, uint32_t timeoutMs) {
   if (timeoutMs == 0) {
     timeoutMs = 5000;  // Default 5s
   }
+  timeoutMs = std::min(timeoutMs, LONGEST_TIME_MS);
 
   // The caller supplies the wait start, including the valid timestamp zero.
   // A configured clock hook supplies only subsequent samples.
   const bool hasTimeHook = (_config.nowMs != nullptr);
   uint32_t start = nowMs;
   uint32_t lastObservedMs = start;
+  uint32_t elapsed = 0;
   uint32_t stalledIterations = 0;
-  const uint32_t maxStalledIterations =
-      waitFlushStallGuardIterations(timeoutMs, _config.i2cTimeoutMs);
+  const uint32_t maxStalledIterations = stallGuardPolls(timeoutMs, _config);
 
   // Wait for power-on delay AND flush to complete.
   // INIT_DELAY is the only power state tickPowerOn() can advance; waiting in
@@ -2569,7 +2608,7 @@ Status SSD1315::waitFlush(uint32_t nowMs, uint32_t timeoutMs) {
     const uint32_t currentMs = hasTimeHook ? _nowMs() : start;
     // Do not begin another bounded tick once the helper's total wait budget is
     // exhausted. In particular, no I2C transaction starts at the deadline.
-    const uint32_t elapsed = elapsedMs(currentMs, start);
+    elapsed = std::max(elapsed, elapsedMs(currentMs, start));
     if (elapsed >= timeoutMs) {
       if (isFlushing()) {
         const Status failure = _failFlush(
@@ -2762,6 +2801,7 @@ void SSD1315::clearDirty() {
     _inPageIteration = false;  // Discarded window data cannot certify a full frame.
   }
   _flushRetryPending = false;
+  _flushDiscarded = true;
   _dirtyPages = 0;
   memset(_dirtyMinCol, 0xFF, sizeof(_dirtyMinCol));
   memset(_dirtyMaxCol, 0x00, sizeof(_dirtyMaxCol));
@@ -3597,28 +3637,39 @@ Status SSD1315::_validateScroll(OperationKind kind,
 
 Status SSD1315::startHorizontalScroll(bool left, uint8_t startPage, uint8_t endPage,
                                        ScrollSpeed speed) {
-  return _runBlockingAdmittedOperation(startHorizontalScrollOperation(
-      _nextCompatibilityOptions(), left, startPage, endPage, speed));
+  return _runBlockingScroll(OperationKind::HORIZONTAL_SCROLL,
+                            scrollSetup(left, startPage, endPage, speed, 0));
 }
 
 Status SSD1315::startVerticalScroll(bool left, uint8_t startPage, uint8_t endPage,
                                      ScrollSpeed speed, uint8_t verticalOffset) {
-  return _runBlockingAdmittedOperation(startVerticalScrollOperation(
-      _nextCompatibilityOptions(), left, startPage, endPage, speed, verticalOffset));
+  return _runBlockingScroll(OperationKind::VERTICAL_SCROLL,
+                            scrollSetup(left, startPage, endPage, speed, verticalOffset));
 }
 
 Status SSD1315::startScroll(const ScrollSetup& setup) {
-  return _runBlockingAdmittedOperation(
-      startScrollOperation(_nextCompatibilityOptions(), setup));
+  return _runBlockingScroll(scrollKind(setup), setup);
 }
 
 Status SSD1315::scrollContent(bool left, uint8_t startPage, uint8_t endPage,
                               uint8_t startColumn, uint8_t endColumn) {
-  if (_attached && _config.nowMs == nullptr) {
+  return _runBlockingScroll(OperationKind::CONTENT_SCROLL,
+                            contentSetup(left, startPage, endPage, startColumn, endColumn));
+}
+
+Status SSD1315::_runBlockingScroll(OperationKind kind, const ScrollSetup& setup) {
+  const bool content = kind == OperationKind::CONTENT_SCROLL;
+  if (_attached && (content || _scrollActive || _scrollRewriteRequired) &&
+      _lacksClock(_config, content)) {
     return Error(Err::INVALID_CONFIG, "blocking scroll requires nowMs callback");
   }
-  return _runBlockingAdmittedOperation(startContentScrollOperation(
-      _nextCompatibilityOptions(), left, startPage, endPage, startColumn, endColumn));
+  return _runBlockingAdmittedOperation(
+      _startScrollOperation(kind, _nextCompatibilityOptions(), setup));
+}
+
+/// True if a blocking call would have to wait for the panel and has no clock for it.
+bool SSD1315::_lacksClock(const Config& config, bool waits) const {
+  return config.nowMs == nullptr && (waits || _gddramRestMs != 0);
 }
 
 /// Moves the framebuffer as the panel has moved its GDDRAM.

@@ -36,8 +36,8 @@ static constexpr uint8_t SET_PAGE_START = 0xB0;        ///< 0xB0-0xB7: Set page 
 static constexpr uint8_t SET_START_LINE = 0x40;        ///< 0x40-0x7F: Set display start line
 
 // Memory addressing modes. The driver always uses the horizontal mode: with the windows 21h
-// and 22h it reaches every byte, so the other modes and their pointers 00h-1Fh and B0h-B7h
-// have no typed call.
+// and 22h it reaches every byte, so the other modes and their pointers 00h-0Fh, 10h-17h and
+// B0h-B7h have no typed call.
 static constexpr uint8_t ADDR_MODE_HORIZONTAL = 0x00;  ///< Horizontal addressing mode
 static constexpr uint8_t ADDR_MODE_VERTICAL = 0x01;    ///< Vertical addressing mode
 static constexpr uint8_t ADDR_MODE_PAGE = 0x02;        ///< Page addressing mode

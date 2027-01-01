@@ -235,7 +235,10 @@ struct Config {
   /// @brief Optional millisecond clock callback.
   /// @note Cooperative operations use pollOperation(nowMs, ...). This hook is
   ///       used by blocking compatibility/diagnostic waits and health stamps.
-  ///       Blocking begin()/recover() with a DISPLAY_ON delay requires it.
+  ///       Blocking begin()/recover() with a DISPLAY_ON delay requires it, and
+  ///       scrollContent().
+  /// @note A blocking call ends with TIMEOUT if the clock shows the same time for at
+  ///       least 2000 polls per ms of clockStepMs.
   NowMsFn nowMs = nullptr;
 
   /// @brief Optional cooperative yield callback used in wait loops.
@@ -370,6 +373,9 @@ struct Config {
   /// @brief Oscillator frequency (0-15). Default: 8.
   /// @note Encodes the controller oscillator-frequency trim. The retained
   ///       sources do not guarantee a portable refresh/flicker relationship.
+  /// @note The data sheet gives a lowest frequency only for 8 (620 kHz at 2.8 V and
+  ///       25 C). For 0..7 the wait after a content scroll assumes at least half
+  ///       of it. Look at the panel when you use both.
   uint8_t oscFrequency = 8;
 
   /// @brief Pre-charge phase 1 register code [1..15]. Default: 2.
