@@ -8,14 +8,23 @@
 #include "common/Ssd1315Console.h"
 #include "common/testkit/testkit_program.h"
 
-/// A transfer takes 1 ms, as on a board with the tick of 1 ms. Other waits sleep, which takes up to 16 ms on Windows.
+/// The time of the console, the driver and the model. A slow PC can stop this program at any place, and the driver must not take that for a slow
+/// bus. So time passes only here: 1 ms for a transfer, as on a board with the tick of 1 ms, else what the PC has slept, as the runner waits in
+/// real time. A transfer also takes 1 ms of the PC or more, so a long job lasts until the runner cancels it.
 struct Port : testkit::ProgramPort {
   const uint32_t* transfers = nullptr;
-  uint32_t seen = 0;
+  uint32_t seen = 0, time = ProgramPort::now();
+  uint32_t now() override { return time; }
   void sleep() override {
-    if (!transfers || seen == *transfers) return ProgramPort::sleep();
+    const uint32_t begin = ProgramPort::now();
+    if (!transfers || seen == *transfers) {
+      ProgramPort::sleep();
+      time += ProgramPort::now() - begin;
+      return;
+    }
     seen = *transfers;
-    for (const uint32_t start = now(); now() == start;) std::this_thread::yield();
+    while (ProgramPort::now() == begin) std::this_thread::yield();
+    ++time;
   }
 };
 
@@ -33,7 +42,7 @@ int main(int argc, char** argv) {
   const auto note = [&] {
     if (!chip.forbidden.empty()) std::fprintf(stderr, "the data sheet forbids: %s\n", chip.forbidden.c_str());
     chip.forbidden.clear();
-    const std::string line = settingsOf(chip) + " selected " + std::to_string(console.selected) + " used " + std::to_string(console.used) + " known " + std::to_string(!console.display.controlStateDirty());
+    const std::string line = settingsOf(chip) + " selected " + std::to_string(console.selected) + " used " + std::to_string(console.display.isAttached() ? console.display.getConfig().i2cAddress : 0) + " known " + std::to_string(!console.display.controlStateDirty());
     if (!file || line == last) return;
     std::fprintf(file, "%s\n", line.c_str());
     std::fflush(file);

@@ -18,6 +18,7 @@ constexpr uint32_t TRANSFER_MS = 50;   // limit of one transfer
 constexpr uint32_t END_MS = 5000;      // of one call that waits, such as a start with a whole picture
 constexpr uint32_t BRIGHT_MS = 10000;  // then a bright picture goes out, because an OLED ages
 constexpr uint32_t OWN_MS = 600000;    // of an operation that only "own poll" moves on
+constexpr uint8_t ADDRESSES[] = {0x3C, 0x3D};
 
 Ssd1315Console* app = nullptr;
 ssd::SSD1315& oled() { return app->display; }
@@ -33,6 +34,10 @@ const char* onOff(bool on) { return on ? "on" : "off"; }
 Result answer(const Status& s) {
   if (s.ok() || s.inProgress()) return {};
   return {nameOf(s.code), static_cast<int32_t>(s.code), s.detail, s.msg};
+}
+Result answer(const I2cResult& r, const char* text) {
+  if (r.ok()) return {};
+  return {r.cause == I2cCause::Nack ? "I2C_NACK_ADDR" : r.cause == I2cCause::Timeout ? "I2C_TIMEOUT" : "I2C_BUS_ERROR", -1, r.raw, text};
 }
 Status wrong(const char* text) { return Status::Error(Err::INTERNAL_ERROR, text); }
 Status needsWholeBuffer() { return oled().isPageBufferMode() ? Status::Error(Err::UNSUPPORTED, "Only with the whole picture in RAM, use init") : Status::Ok(); }
@@ -73,24 +78,32 @@ Status send() {
   const Status s = oled().requestFlush();
   return s.ok() ? oled().waitFlush(now()) : s;
 }
+/// Why no picture can go out now. Then the one in RAM does not change either.
+Status refusal() {
+  const ssd::SettingsSnapshot s = oled().getSettings();
+  if (!s.initialized) return Status::Error(Err::NOT_INITIALIZED, "Use init first");
+  if (s.controlStateDirty) return Status::Error(Err::CONTROL_STATE_UNKNOWN, "Use recover or init first");
+  return s.scrollActive ? Status::Error(Err::STATE_ERROR, "Use scroll stop first") : Status::Ok();
+}
 /// Draws and sends. A page buffer holds only a part of the picture, so there each part is drawn, and nothing of the old picture stays.
 template <class Draw>
 Status paint(Draw&& draw) {
   ssd::SSD1315& d = oled();
+  Status s = refusal();
   if (!d.isPageBufferMode()) {
-    Status s = send();  // what is left, and if the driver refuses it, the picture in RAM must not change either
-    if (s.ok() && d.getSettings().scrollActive) s = Status::Error(Err::STATE_ERROR, "Use scroll stop first");
+    if (s.ok()) s = send();  // what is left
     if (!s.ok()) return s;
     draw(d);
     return send();
   }
-  d.clearDirty();  // what a failed picture has left
-  Status s = d.firstPage();
+  if (s.ok()) s = d.clearDirtyIfIdle();  // what a failed picture has left
+  if (s.ok()) s = d.firstPage();
+  if (!s.ok()) return s;
   app->painted = {};
   while (s.ok() && d.isPageIterating()) {
     draw(d);
     const size_t size = d.getBufferSize(), rest = size_t{d.totalPages()} * d.getConfig().width - d.currentPageIndex() * size;
-    app->painted.add(d.getBuffer(), std::min(size, rest));
+    app->painted.add(d.getBuffer(), std::min(size, rest), d.getConfig());
     s = send();
     if (s.ok()) (void)d.nextPage();
   }
@@ -102,7 +115,7 @@ Result drawn(Draw&& draw) { return answer(paint(draw)); }
 Ssd1315Console::Picture picture() {
   if (oled().isPageBufferMode()) return app->painted;
   Ssd1315Console::Picture all;
-  all.add(oled().getBuffer(), oled().getBufferSize());
+  all.add(oled().getBuffer(), oled().getBufferSize(), oled().getConfig());
   return all;
 }
 
@@ -121,58 +134,114 @@ ssd::Config setup(uint8_t address, uint8_t pages) {
 }
 uint8_t allPages() { return static_cast<uint8_t>(app->board.panel.height / 8); }
 
+/// The one way in which the console ends a picture by itself: panel off, then its charge pump, in one transfer. It needs no driver, and nothing
+/// in it can switch a panel on. The NOP bytes are for a command that came only in part before.
+Result darken(uint8_t address) {
+  constexpr uint8_t NOP = ssd::cmd::NOP;
+  constexpr uint8_t BYTES[] = {ssd::cmd::CTRL_COMMAND, NOP, NOP, NOP, NOP, NOP, NOP, NOP, ssd::cmd::DISPLAY_OFF, ssd::cmd::SET_CHARGE_PUMP, static_cast<uint8_t>(ssd::ChargePumpVoltage::OFF)};
+  const I2cResult r = app->bus.transfer(address, BYTES, sizeof(BYTES), nullptr, 0, TRANSFER_MS);
+  if (r.ok()) app->panelAt(address) = {}, app->panelAt(address).isOff = true;
+  return answer(r, "The panel may still be on");
+}
+/// Nobody asked for it, so it is told.
+void darkenAndTell(uint8_t address, const char* why) {
+  const Result r = darken(address);
+  Rows& event = app->console.event("dark");
+  event.hexValue("addr", address, 2);
+  event.value("why", why);
+  event.value("result", r.name);
+}
+/// The driver forgets the panel and waits for init. Until then probe and profile work.
+void waitForInit(uint8_t address) {
+  oled().end();
+  (void)oled().attach(setup(address, allPages()));
+}
+/// Before the driver goes to this address: a panel at the other one must not stay on alone.
+void leaveOther(uint8_t address) {
+  const uint8_t other = address ^ 1;
+  if (app->panelAt(other).isOn) darkenAndTell(other, "left");
+}
+bool isUsed(uint8_t address) { return oled().isAttached() && oled().getConfig().i2cAddress == address; }
+
 /// A new start of the driver: settings of the config, empty picture, panel on.
 Status restart(const ssd::Config config) {  // a copy, because the driver forgets its own one
-  app->used = config.i2cAddress;
+  leaveOther(config.i2cAddress);
   oled().end();  // also ends an operation that still runs
   Status s = oled().begin(config);
   if (s.ok() && oled().isPageBufferMode()) {  // the driver leaves the panel off until the whole picture was sent
     s = paint([](ssd::SSD1315&) {});
-    if (s.ok()) s = run(oled().startWake(byOwner()));
+    if (s.ok() && app->console.wait(0, END_MS)) s = run(oled().startWake(byOwner()));  // not after "cancel"
   }
   return s;
 }
-/// Dark and as after the start, in every state.
-Status dark() { return restart(setup(app->used, allPages())); }
 
-/// More than half of the pixels have been on for BRIGHT_MS.
-bool isTooLong() {
-  const ssd::SettingsSnapshot s = oled().getSettings();
-  if (s.initialized) {  // else a start has failed, and the panel shows what it showed before
-    const uint32_t all = uint32_t{s.width} * s.height, lit = picture().lit;
-    const bool isBright = s.panelPowerState != PanelPowerState::OFF && (s.allPixelsOn || (s.invert ? all - lit : lit) * 2 > all);
-    if (isBright && !app->isBright) app->brightSince = now();
-    app->isBright = isBright;
-  }
-  return app->isBright && now() - app->brightSince >= BRIGHT_MS;
+/// Shows a panel with these settings more than half of its pixels?
+bool isBright(const ssd::SettingsSnapshot& s) {
+  const Ssd1315Console::Picture p = picture();
+  const uint32_t all = uint32_t{s.width} * s.height, lit = s.zoom ? 2 * p.upper : p.lit;
+  return s.allPixelsOn || (s.invert ? all - lit : lit) * 2 > all;
 }
-/// Between the commands.
-void work() {
-  oled().tick(now());
-  if (!isTooLong()) return;
-  const Result r = answer(dark());
-  app->brightSince = now();  // the next try, if the panel did not hear it
-  Rows& event = app->console.event("dark");
-  event.value("after_s", BRIGHT_MS / 1000);
-  event.value("result", r.name);
+/// What the panel of the driver shows now. A bright one counts as bright until the driver is sure that it is darker, because the darker picture or
+/// command can have been lost.
+void look(const ssd::SettingsSnapshot& s) {
+  Ssd1315Console::Panel& panel = app->panelAt(s.i2cAddress);
+  const bool isOff = s.panelPowerState == PanelPowerState::OFF;
+  if (s.initialized && !isOff && isBright(s)) {
+    if (!panel.isBright) panel.brightSince = now();
+    panel.isBright = true;
+  } else if (isOff || (s.initialized && !s.controlStateDirty && s.gddramSynchronized)) {
+    panel.isBright = false;
+  }
+}
+/// Ends each picture that was bright for BRIGHT_MS. False if it was the one of the driver, which then waits for init.
+bool watch() {
+  if (oled().isAttached()) look(oled().getSettings());
+  bool isGood = true;
+  for (const uint8_t address : ADDRESSES) {
+    Ssd1315Console::Panel& panel = app->panelAt(address);
+    if (!panel.isBright || now() - panel.brightSince < BRIGHT_MS) continue;
+    darkenAndTell(address, "bright");
+    panel.brightSince = now();  // the next try, if the panel did not hear it
+    if (!isUsed(address)) continue;
+    waitForInit(address);
+    isGood = false;
+  }
+  return isGood;
+}
+Result tooLong() { return {nameOf(Err::CANCELLED), static_cast<int32_t>(Err::CANCELLED), 0, "The picture was bright for too long, use init"}; }
+/// The answer to a setting can be lost after the panel has taken it. So it may be bright then.
+Status shown(const Status& s, bool ssd::SettingsSnapshot::*setting, bool value) {
+  ssd::SettingsSnapshot wanted = oled().getSettings();
+  wanted.*setting = value;
+  if (!s.ok() && wanted.controlStateDirty) look(wanted);
+  return s;
 }
 
 // ---------------------------------------------------------------- state
+/// After "off" the driver knows nothing, but the console does.
+const char* powerOf(const ssd::SettingsSnapshot& s) { return ssd::toString(!s.initialized && s.attached && app->panelAt(s.i2cAddress).isOff ? PanelPowerState::OFF : s.panelPowerState); }
+
 Result showState(Call& c) {
   const ssd::SettingsSnapshot s = oled().getSettings();
   c.value("state", DRIVER_STATES[static_cast<size_t>(s.state)]);
-  c.value("power", ssd::toString(s.panelPowerState), named("panel"));
+  c.value("power", powerOf(s), named("panel"));
   c.value("control", oled().controlStateDirty() || !s.initialized ? "unknown" : "known", named("settings of the panel"));
   c.value("synced", yesNo(s.gddramSynchronized), named("picture sent"));
-  c.value("bright", yesNo(app->isBright));
-  if (app->isBright) c.value("dark_in_ms", BRIGHT_MS - std::min(BRIGHT_MS, now() - app->brightSince), named("goes out in", 0, "ms"));
+  bool isBright = false;
+  uint32_t since = 0;
+  for (const uint8_t address : ADDRESSES) {
+    const Ssd1315Console::Panel& panel = app->panelAt(address);
+    if (panel.isBright) isBright = true, since = std::max(since, now() - panel.brightSince);
+  }
+  c.value("bright", yesNo(isBright));
+  if (isBright) c.value("dark_in_ms", BRIGHT_MS - std::min(BRIGHT_MS, since), named("goes out in", 0, "ms"));
   return {};
 }
 /// What the driver has sent. The chip cannot be read over I2C.
 Result settings(Call& c) {
   const ssd::SettingsSnapshot s = oled().getSettings();
   const Ssd1315Console::Picture all = picture();
-  c.value("power", ssd::toString(s.panelPowerState), named("panel"));
+  c.value("power", powerOf(s), named("panel"));
   c.value("control", s.controlStateDirty || !s.initialized ? "unknown" : "known", named("settings"));
   c.value("contrast", s.contrast);
   c.value("invert", onOff(s.invert));
@@ -234,9 +303,10 @@ Result scan(Call& c) {
   Result first;
   uint32_t found = 0;
   for (uint8_t address = 0x08; address <= 0x77 && c.keepGoing(); ++address) {
+    (void)watch();
     const I2cResult r = app->bus.probe(address, TRANSFER_MS);
     if (r.ok()) c.hexValue("addr", address, 2, plain()), ++found;
-    else if (r.cause != I2cCause::Nack && first.ok()) first = {r.cause == I2cCause::Timeout ? "I2C_TIMEOUT" : "I2C_BUS_ERROR", -1, r.raw, "The bus does not work"};
+    else if (r.cause != I2cCause::Nack && first.ok()) first = answer(r, "The bus does not work");
   }
   if (first.ok()) c.atEnd("found", found);
   return first;
@@ -258,11 +328,7 @@ Result showPresence(Call& c, const Result& r, uint8_t address) {
   return r;
 }
 Result probe(Call& c) { return showPresence(c, answer(oled().probe()), oled().getConfig().i2cAddress); }
-Result probeAddress(Call& c) {
-  const I2cResult r = app->bus.probe(byteAt(c, 0), TRANSFER_MS);
-  const Result bad = {r.cause == I2cCause::Nack ? "I2C_NACK_ADDR" : r.cause == I2cCause::Timeout ? "I2C_TIMEOUT" : "I2C_BUS_ERROR", -1, r.raw, "Nobody answers"};
-  return showPresence(c, r.ok() ? Result{} : bad, byteAt(c, 0));
-}
+Result probeAddress(Call& c) { return showPresence(c, answer(app->bus.probe(byteAt(c, 0), TRANSFER_MS), "Nobody answers"), byteAt(c, 0)); }
 Result freeBus() {
   const I2cReset r = app->bus.reset();
   if (r.ok()) return {};
@@ -277,7 +343,15 @@ Result busRecover(Call& c) {
 // ---------------------------------------------------------------- chip
 Result init(Call&) { return answer(restart(setup(app->selected, allPages()))); }
 Result initPages(Call& c) { return answer(restart(setup(app->selected, byteAt(c, 0)))); }
-Result off(Call&) { return answer(dark()); }
+/// Each panel that this console has switched on, or the one of the board if there is none.
+Result off(Call&) {
+  const uint8_t home = app->board.panel.i2cAddress, other = home ^ 1;
+  const bool isOtherOn = app->panelAt(other).isOn;
+  const Result first = isOtherOn ? darken(other) : Result{};
+  const Result last = isOtherOn && !app->panelAt(home).isOn ? first : darken(home);
+  waitForInit(isOtherOn && first.ok() ? other : home);
+  return first.ok() ? last : first;
+}
 Result startChip(Call& c) {
   const Result r = freeBus();
   return r.ok() ? init(c) : r;
@@ -349,10 +423,9 @@ Result showPixel(Call& c) {
 }
 Result bitmap(Call& c) {
   uint8_t bytes[64];
-  const size_t size = c.hex(4, bytes, sizeof(bytes));
-  Status drawing;
-  const Status s = paint([&](ssd::SSD1315& d) { drawing = d.drawBitmap(at(c, 0), at(c, 1), bytes, at(c, 2), at(c, 3), size); });
-  return answer(drawing.ok() ? s : drawing);
+  const size_t size = c.hex(4, bytes, sizeof(bytes)), needed = static_cast<size_t>((c.integer(2) + 7) / 8 * c.integer(3));
+  if (size < needed) return answer(Status::Error(Err::BUFFER_TOO_SMALL, "Each row needs (w + 7) / 8 bytes", static_cast<int32_t>(needed)));
+  return drawn([&](ssd::SSD1315& d) { (void)d.drawBitmap(at(c, 0), at(c, 1), bytes, at(c, 2), at(c, 3), size); });
 }
 Result showBuffer(Call& c) {
   constexpr uint8_t STEP = 32;
@@ -365,45 +438,53 @@ Result showBuffer(Call& c) {
   }
   return {};
 }
-Result showSent(Call& c, const Status& s) {
-  const ssd::FlushStatus f = oled().getFlushStatus();
-  c.value("bytes", f.bytesCompleted, named("sent", 0, "bytes"));
-  c.value("transfers", f.transactionCount);
+/// Shows what this command has sent. The driver would show its last picture if there was nothing to send.
+template <class Send>
+Result counted(Call& c, Send&& sendIt) {
+  const uint32_t bytes = app->dataBytes, transfers = app->transfers;
+  const Status s = sendIt();
+  c.value("bytes", app->dataBytes - bytes, named("sent", 0, "bytes"));
+  c.value("transfers", app->transfers - transfers);
   return answer(s);
 }
-Result flush(Call& c) { return showSent(c, send()); }
+Result flush(Call& c) { return counted(c, send); }
 Result flushAll(Call& c) {
-  Status s = needsWholeBuffer();
+  const Status s = needsWholeBuffer();
   if (!s.ok()) return answer(s);
   oled().markAllDirty();
-  s = send();
-  return showSent(c, s);
+  return counted(c, send);
 }
 Result flushPart(Call& c) {
-  Status s = needsWholeBuffer();
-  if (s.ok()) s = oled().requestFlushRect(at(c, 0), at(c, 1), at(c, 2), at(c, 3));
-  if (s.ok()) s = oled().waitFlush(now());
-  return showSent(c, s);
+  return counted(c, [&] {
+    Status s = needsWholeBuffer();
+    if (s.ok()) s = oled().requestFlushRect(at(c, 0), at(c, 1), at(c, 2), at(c, 3));
+    return s.ok() ? oled().waitFlush(now()) : s;
+  });
 }
 
 // ---------------------------------------------------------------- panel
 Result setContrast(Call& c) { return answer(oled().setContrast(byteAt(c, 0))); }
-Result setInvert(Call& c) { return answer(oled().setInvert(c.isOn(0))); }
-/// Only bytes that are sent after it are mirrored. With a page buffer that is the next picture.
-Result setFlipX(Call& c) {
-  const Status s = oled().setFlipX(c.isOn(0));
-  return answer(s.ok() && !oled().isPageBufferMode() ? send() : s);
+Status invertTo(bool on) { return shown(oled().setInvert(on), &ssd::SettingsSnapshot::invert, on); }
+Status allOnTo(bool on) { return shown(oled().setAllPixelsOn(on), &ssd::SettingsSnapshot::allPixelsOn, on); }
+Result setInvert(Call& c) { return answer(invertTo(c.isOn(0))); }
+/// The picture must go out again. A page buffer does not have it any more, so there somebody must draw it again.
+Result sendAgain(Call& c, const Status& s) {
+  if (!oled().isPageBufferMode()) return answer(s.ok() ? send() : s);
+  if (s.ok()) c.atEnd("draw_again", "yes");
+  return answer(s);
 }
+/// Only bytes that are sent after it are mirrored.
+Result setFlipX(Call& c) { return sendAgain(c, oled().setFlipX(c.isOn(0))); }
 Result setFlipY(Call& c) { return answer(oled().setFlipY(c.isOn(0))); }
-Result setAllOn(Call& c) { return answer(oled().setAllPixelsOn(c.isOn(0))); }
-Result setZoom(Call& c) { return answer(oled().setZoom(c.isOn(0))); }
+Result setAllOn(Call& c) { return answer(allOnTo(c.isOn(0))); }
+Result setZoom(Call& c) { return answer(shown(oled().setZoom(c.isOn(0)), &ssd::SettingsSnapshot::zoom, c.isOn(0))); }
 Result fadeOff(Call&) { return answer(oled().setFadeMode(ssd::FadeMode::OFF)); }
 Result fade(Call& c) { return answer(oled().setFadeMode(c.choice(0) ? ssd::FadeMode::BLINK : ssd::FadeMode::FADE_OUT, byteAt(c, 1))); }
 Result setPower(Call& c) {
   if (!c.isOn(0)) return answer(run(oled().startSleep(byOwner())));
   const Status s = send();  // the driver only shows a picture that it has sent
   const bool isOff = oled().panelPowerState() != PanelPowerState::ON;
-  return answer(s.ok() && isOff ? run(oled().startWake(byOwner())) : s);
+  return answer(s.ok() && isOff && app->console.wait(0, END_MS) ? run(oled().startWake(byOwner())) : s);  // not after "cancel"
 }
 Result scrollSideways(Call& c) { return answer(oled().startHorizontalScroll(c.choice(0) == 0, byteAt(c, 1), byteAt(c, 2), static_cast<ssd::ScrollSpeed>(c.integer(3)))); }
 Result scrollBoth(Call& c) { return answer(oled().startVerticalScroll(c.choice(0) == 0, byteAt(c, 1), byteAt(c, 2), static_cast<ssd::ScrollSpeed>(c.integer(3)), byteAt(c, 4))); }
@@ -419,14 +500,8 @@ Result scroll(Call& c) {
   s.endColumn = byteAt(c, 6);
   return answer(oled().startScroll(s));
 }
-/// The chip may have changed its memory, so the whole picture goes out again. With a page buffer only a new picture can do that.
-Status stopScroll() {
-  const Status s = oled().stopScroll();
-  if (!s.ok() || oled().isPageBufferMode()) return s;
-  oled().markAllDirty();
-  return send();
-}
-Result scrollStop(Call&) { return answer(stopScroll()); }
+/// The chip may have changed its memory, so the driver wants the whole picture again.
+Result scrollStop(Call& c) { return sendAgain(c, oled().stopScroll()); }
 Result setArea(Call& c) { return answer(oled().setVerticalScrollArea(byteAt(c, 0), byteAt(c, 1))); }
 Result move(Call& c) {
   const Status s = oled().scrollContent(c.choice(0) == 0, byteAt(c, 1), byteAt(c, 2), byteAt(c, 3), byteAt(c, 4));
@@ -439,23 +514,22 @@ Result testChange(Call& c) {
   ssd::SSD1315& d = oled();
   c.startJob(END_MS);
   if (!c.keepGoing()) return {};
-  Status s = restart(setup(app->used, c.choice(0) == PARTS ? 1 : allPages()));
+  Status s = restart(setup(d.isAttached() ? d.getConfig().i2cAddress : app->selected, c.choice(0) == PARTS ? 1 : allPages()));
   if (s.ok()) s = paint(drawTestPicture);
-  if (!s.ok()) return answer(s);
+  if (!s.ok() || !c.keepGoing()) return answer(s);
   switch (c.choice(0)) {
     case FLIP_X:
       s = d.setFlipX(!d.getConfig().flipX);
       if (s.ok()) s = send();
       break;
     case FLIP_Y: s = d.setFlipY(!d.getConfig().flipY); break;
-    case INVERT: s = d.setInvert(!d.getConfig().invert); break;
+    case INVERT: s = invertTo(!d.getConfig().invert); break;
     case DIM: s = d.setContrast(1); break;
     case ZOOM: s = d.setZoom(true); break;
     case BLINK: s = d.setFadeMode(ssd::FadeMode::BLINK); break;
     case WAKE:  // the panel must keep the picture
       s = run(d.startSleep(byOwner()));
-      app->console.wait(1000, END_MS);
-      if (s.ok()) s = run(d.startWake(byOwner()));
+      if (s.ok() && c.pause(1000)) s = run(d.startWake(byOwner()));
       break;
     case LEFT: s = d.startHorizontalScroll(true, 0, lastPage()); break;
     case UP: s = d.startScroll(upwards()); break;
@@ -490,13 +564,13 @@ void showOperation(Call& c, const ssd::OperationProgress& p) {
 Result byHand(Call& c, const Status& started) {
   if (!started.ok()) return answer(started);
   c.startJob(OWN_MS);
-  while (oled().getOperationProgress().state == ssd::OperationState::ACTIVE && c.pause(20) && !isTooLong()) {
+  while (oled().getOperationProgress().state == ssd::OperationState::ACTIVE && c.pause(20)) {
+    if (!watch()) return tooLong();
   }
-  const bool isStopped = oled().cancelOperation().ok();
+  (void)oled().cancelOperation();  // after "cancel"
   ssd::OperationResult result;
   const Status s = oled().takeOperationResult(result);
   showOperation(c, result);
-  if (isStopped) return {nameOf(Err::CANCELLED), static_cast<int32_t>(Err::CANCELLED), 0, "The picture was bright for too long"};  // after "cancel" the console says it
   return answer(s.ok() ? result.status : s);
 }
 Result ownState(Call& c) {
@@ -505,7 +579,10 @@ Result ownState(Call& c) {
   showOperation(c, oled().getOperationProgress());
   return {};
 }
-Result ownAttach(Call&) { return answer(oled().attach(setup(app->selected, allPages()))); }
+Result ownAttach(Call&) {
+  leaveOther(app->selected);
+  return answer(oled().attach(setup(app->selected, allPages())));
+}
 Result ownDetach(Call&) {
   oled().detach();
   return {};
@@ -540,6 +617,10 @@ Result stress(Call& c) {
   if (!s.ok()) return answer(s);
   Samples samples("picture_ms", 0, "ms");
   for (uint32_t i = 0; i < count && c.keepGoing(); ++i) {
+    if (!watch()) {  // "allon on" shines through all pictures
+      c.row(samples);
+      return tooLong();
+    }
     const uint32_t begin = now();
     s = paint([i](ssd::SSD1315& d) {
       d.clear();
@@ -631,9 +712,9 @@ Status testSettings() {
   if (s.ok()) s = d.setInvert(!d.getConfig().invert);
   if (s.ok()) s = d.setFlipX(!d.getConfig().flipX);
   if (s.ok()) s = d.setFlipY(!d.getConfig().flipY);
-  if (s.ok()) s = d.setZoom(true);
+  if (s.ok()) s = d.setZoom((static_cast<uint8_t>(d.getConfig().comPins) & 0x10) != 0);  // on only works with alternative COM pins
   if (s.ok()) s = d.setFadeMode(ssd::FadeMode::BLINK, 1);
-  if (s.ok()) s = d.setAllPixelsOn(true);
+  if (s.ok()) s = allOnTo(true);
   if (s.ok()) s = d.setVerticalScrollArea(0, 8);
   return s.ok() ? d.recover() : s;
 }
@@ -642,7 +723,8 @@ Status testScroll() {
   Status s = d.startScroll(upwards());
   if (s.ok() && lastColumn() == 127) s = d.startHorizontalScroll(true, 0, lastPage());
   if (s.ok() && lastColumn() == 127) s = d.startVerticalScroll(false, 0, lastPage(), ssd::ScrollSpeed::FRAMES_2, 1);
-  if (s.ok()) s = stopScroll();
+  if (s.ok()) s = d.stopScroll();
+  if (s.ok()) s = send();
   if (s.ok()) s = d.scrollContent(true, 0, lastPage(), 0, lastColumn());
   return s.ok() ? send() : s;
 }
@@ -663,11 +745,11 @@ bool sameSettings(const ssd::SettingsSnapshot& a, const ssd::SettingsSnapshot& b
          a.flipY == b.flipY && a.allPixelsOn == b.allPixelsOn && a.zoom == b.zoom && a.fade == b.fade && a.verticalScrollTop == b.verticalScrollTop &&
          a.verticalScrollRows == b.verticalScrollRows && a.pageBufferPages == b.pageBufferPages && a.scrollActive == b.scrollActive;
 }
-/// Sends the old settings and the old picture. Of a page buffer there is no old picture.
+/// Sends the old settings and the old picture.
 Status restore(const ssd::Config& config, const ssd::SettingsSnapshot& before) {
   ssd::SSD1315& d = oled();
   Status s = restart(config);
-  if (s.ok() && !before.pageBufferMode) {
+  if (s.ok()) {
     memcpy(d.getBuffer(), app->saved, d.getBufferSize());
     d.markAllDirty();
     s = send();
@@ -683,10 +765,11 @@ Result selftest(Call& c) {
   const ssd::SettingsSnapshot before = oled().getSettings();
   if (!before.initialized || before.controlStateDirty || before.panelPowerState == PanelPowerState::UNKNOWN) return answer(Status::Error(Err::CONTROL_STATE_UNKNOWN, "Use init first"));
   if (before.scrollActive) return answer(Status::Error(Err::STATE_ERROR, "Use scroll stop first"));
+  if (before.pageBufferMode) return answer(needsWholeBuffer());  // nobody could put its picture back
   c.startJob(20000);
   if (!c.keepGoing()) return {};
   const ssd::Config config = oled().getConfig();
-  if (!before.pageBufferMode) memcpy(app->saved, oled().getBuffer(), oled().getBufferSize());
+  memcpy(app->saved, oled().getBuffer(), oled().getBufferSize());
   Status s = restart(setup(config.i2cAddress, allPages()));
   for (const auto& check : CHECKS) {
     if (!s.ok() || !c.keepGoing()) break;
@@ -701,8 +784,8 @@ Result selftest(Call& c) {
     if (back.ok()) break;
   }
   c.cleanup(answer(back));
-  c.restored(false);  // all was sent again, but this chip cannot be read
-  c.line("The old settings and the old picture were sent again. The chip cannot be read, so look at the panel.");
+  c.restored(false);  // this chip cannot be read
+  if (back.ok()) c.line("The old settings and the old picture were sent again. The chip cannot be read, so look at the panel.");
   return answer(s);
 }
 
@@ -713,24 +796,24 @@ Result selftest(Call& c) {
 constexpr Row TABLE[] = {
     HELP, VERSION.alias("ver"), STATUS(showState), RESULT, CANCEL, COLOR,
 
-    Row("off", "", Class::Setting, "chip", "Empty picture and the settings of the start, works in every state", off).off(),
+    Row("off", "", Class::Setting, "chip", "Panel and charge pump off, works in every state, then init", off).off(),
     Row("init", "", Class::Setting, "chip", "Start the driver at the address of addr, empty picture", init).alias("begin"),
     Row("init", "<pages:1..8>", Class::Setting, "chip", "The same with so many pages in RAM, each command then draws a new picture", initPages).example("init 1"),
     Row("cfg", "", Class::Cached, "chip", "Settings and picture that the driver has sent", settings).alias("settings,config"),
     Row("profile", "", Class::Cached, "chip", "Size, electrical settings and limits, see BoardConfig.h", profile),
     Row("health", "", Class::Cached, "chip", "Counters and last errors of the driver", health).alias("drv,counters"),
     Row("recover", "", Class::Setting, "chip", "Send the settings and the picture again, zoom, fade, scroll and allon end", recover),
-    Row("shutdown", "", Class::Setting, "chip", "Panel and charge pump off, then init", shutdown),
+    Row("shutdown", "", Class::Setting, "chip", "Panel and charge pump off by the driver, then init", shutdown),
     Row("invalidate", "", Class::Setting, "chip", "Tell the driver that the panel lost its settings, then recover", invalidate),
     Row("cmd", "<data:hex 1..32>", Class::Load, "chip", "Raw command bytes, then recover", raw)
-        .change("the panel gets the bytes without a check. What it shows then stays until off")
+        .change("the panel gets the bytes without a check. What it shows then stays until off, the 10 s of a bright picture do not count for it")
         .example("cmd e3 confirm"),
 
     Row("clear", "", Class::Setting, "picture", "Empty picture", clear),
     Row("fill", "", Class::Setting, "picture", "All pixels on, off after 10 s", fill),
     Row("pattern", "<checker|columns|rows> <size:1..64>", Class::Setting, "picture", "Every second field, column or row", pattern).example("pattern checker 8"),
     Row("testpic", "", Class::Setting, "picture", "Frame, TOP LEFT, disc below on the right, line below on the left", testPicture),
-    Row("testpic", "<flipx|flipy|invert|dim|zoom|blink|wake|left|up|both|move|parts>", Class::Setting, "picture", "After off, with one change", testChange).example("testpic flipx"),
+    Row("testpic", "<flipx|flipy|invert|dim|zoom|blink|wake|left|up|both|move|parts>", Class::Setting, "picture", "As after init, with one change", testChange).example("testpic flipx"),
     Row("text", "<text:text 60>", Class::Setting, "picture", "Only this text, 21 characters in a line", text).example("text Hello 123"),
     Row("textat", AT " <text:text 60>", Class::Setting, "picture", "Text into the picture", textAt).example("textat 10 20 Hello"),
     Row("textw", "<text:text 60>", Class::Cached, "picture", "Width of a text", textWidth).example("textw Hello"),
@@ -754,7 +837,7 @@ constexpr Row TABLE[] = {
     Row("contrast", "<1..255>", Class::Setting, "panel", "Brightness", setContrast).example("contrast 127"),
     Row("invert", "<on|off>", Class::Setting, "panel", "Swap on and off, a dark picture is then off after 10 s", setInvert).example("invert off"),
     Row("allon", "<on|off>", Class::Setting, "panel", "All pixels on without a change of the picture, off after 10 s", setAllOn).example("allon off"),
-    Row("flipx", "<on|off>", Class::Setting, "panel", "Mirror left and right, sends the picture again", setFlipX).example("flipx off"),
+    Row("flipx", "<on|off>", Class::Setting, "panel", "Mirror left and right, sends the picture. With a page buffer draw it", setFlipX).example("flipx off"),
     Row("flipy", "<on|off>", Class::Setting, "panel", "Turn up and down", setFlipY).example("flipy off"),
     Row("zoom", "<on|off>", Class::Setting, "panel", "Upper half at double height", setZoom).example("zoom off"),
     Row("fade", "off", Class::Setting, "panel", "No fading", fadeOff),
@@ -763,7 +846,7 @@ constexpr Row TABLE[] = {
     Row("scrollh", "<left|right> " PAGES " <speed:0..7>", Class::Setting, "motion", "Pages move, speed 0..7: 6 32 64 128 3 4 5 2 frames", scrollSideways).example("scrollh left 0 7 7"),
     Row("scrollv", "<left|right> " PAGES " <speed:0..7> <rows:0..63>", Class::Setting, "motion", "Also up by rows", scrollBoth).example("scrollv left 0 7 7 1"),
     Row("scroll", "<left|right|up> " PAGES " <speed:0..7> <rows:0..63> <x:0..127> <x2:0..127>", Class::Setting, "motion", "Any scroll", scroll).example("scroll up 0 7 7 1 0 127"),
-    Row("scroll stop", "", Class::Setting, "motion", "Stop, and send the picture again", scrollStop),
+    Row("scroll stop", "", Class::Setting, "motion", "Stop, and send the picture again. With a page buffer draw it again", scrollStop),
     Row("scrollarea", "<top:0..63> <rows:1..64>", Class::Setting, "motion", "Fixed rows, and rows that go up", setArea).example("scrollarea 0 64"),
     Row("move", "<left|right> " PAGES " <x:0..127> <x2:0..127>", Class::Setting, "motion", "The picture moves by one column, once", move).example("move left 0 7 0 127"),
 
@@ -799,16 +882,25 @@ const char* cleanOf(std::string_view gitStatus) { return gitStatus == "clean" ? 
 }  // namespace
 
 // ---------------------------------------------------------------- the program around it
-void Ssd1315Console::Picture::add(const uint8_t* bytes, size_t size) {
-  crc = crc32(crc, {reinterpret_cast<const char*>(bytes), size});
-  for (size_t i = 0; i < size; ++i) {
+void Ssd1315Console::Picture::add(const uint8_t* bytes, size_t count, const ssd::Config& panel) {
+  crc = crc32(crc, {reinterpret_cast<const char*>(bytes), count});
+  for (size_t i = 0; i < count; ++i, ++size) {
+    const size_t row = size / panel.width * 8, half = panel.height / 2u;
     for (unsigned rest = bytes[i]; rest; rest &= rest - 1) ++lit;
+    for (unsigned rest = row + 8 <= half ? bytes[i] : row < half ? bytes[i] & 0x0F : 0; rest; rest &= rest - 1) ++upper;
   }
 }
 
 I2cResult Ssd1315Console::ReportedBus::transfer(uint8_t address, const uint8_t* tx, size_t txSize, uint8_t* rx, size_t rxSize, uint32_t limitMs) {
   const I2cResult r = owner_.board.bus.transfer(address, tx, txSize, rx, rxSize, limitMs);
   owner_.console.effect(r.noEffect() ? Effect::None : r.ok() ? Effect::Changed : Effect::Unknown);
+  ++owner_.transfers;
+  if (r.ok() && tx[0] == ssd::cmd::CTRL_DATA) owner_.dataBytes += static_cast<uint32_t>(txSize - 1);
+  if (!r.noEffect() && tx[0] == ssd::cmd::CTRL_COMMAND && memchr(tx + 1, ssd::cmd::DISPLAY_ON, txSize - 1)) {
+    Panel& panel = owner_.panelAt(address);
+    panel.isOn = true;
+    panel.isOff = false;
+  }
   return r;
 }
 
@@ -821,7 +913,8 @@ Ssd1315Console::Ssd1315Console(const Ssd1315Board& mainBoard)
 }
 void Ssd1315Console::start() { console.start(startChip); }
 void Ssd1315Console::poll() {
-  work();
+  oled().tick(now());
+  (void)watch();
   console.poll();
 }
 const Row* Ssd1315Console::table(size_t& rows) {

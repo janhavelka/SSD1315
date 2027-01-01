@@ -86,13 +86,18 @@ LEFT, BLOCKS = box(8, 8, 24, 16), box(8, 8, 24, 16) | box(100, 40, 20, 20)      
 
 
 # ---------------------------------------------------------------- steps
+def said(effect, fields):
+    """The fields, and that the console does not say that it has read a change back: this chip cannot be read."""
+    return dict(fields, verified="no") if effect == "changed" else fields
+
+
 def ask(command, code="OK", effect="none", more=None, **fields):
-    return dict(command=command, expect=dict(code=code, effect=effect, fields=fields), **more or {})
+    return dict(command=command, expect=dict(code=code, effect=effect, fields=said(effect, fields)), **more or {})
 
 
 def put(command, fields=None, **after):
     """A command that changes the panel, and what cfg must show then."""
-    return dict(command=command, expect=dict(effect="changed", fields=fields or {}), after=after)
+    return dict(command=command, expect=dict(effect="changed", fields=said("changed", fields or {})), after=after)
 
 
 def draw(command, points):
@@ -118,42 +123,56 @@ def refused(code, *commands):
     return [ask(command, code) for command in commands]
 
 
-def by_hand(command, transfers, polls=1, wait_ms=0, **after):
+def by_hand(command, transfers, polls=1, wait_ms=0, judge=None, **after):
     """An operation that only "own poll" moves on. wait_ms: the panel needs this time, which begins with the next poll."""
     steps = polls * [ask("own poll 8", effect="changed")]
     steps += [ask("own poll 0", operation_state="active"), dict(wait_ms=wait_ms), ask("own poll 0")] if wait_ms else []
     return [dict(command=command, job="steps"), *steps,
-            dict(command=None, expect=dict(effect="changed", fields=dict(operation_state="succeeded", transfers=str(transfers))), **dict(after=after) if after else {})]
+            dict(command=None, expect=dict(effect="changed", fields=said("changed", dict(operation_state="succeeded", transfers=transfers if judge else str(transfers)))),
+                         **dict(after=after) if after else {}, **dict(judge=judge) if judge else {})]
+
+
+def pump_off(answer, saved):
+    """One transfer switches the panel off, and one its charge pump if the module uses it."""
+    wanted = "1" if saved["profile"]["pump"] == "0x10" else "2"
+    return None if answer["transfers"] == wanted else f"{answer['transfers']} transfers and not {wanted}"
 
 
 def stress(count):
     return dict(command=f"stress {count}", job=True, limit_ms=count * 500 + 10000,
-                expect=dict(effect="changed", fields=dict(ok=str(count), failed="0", max_picture_ms=[1, 1000])), after=seen(EMPTY))
+                expect=dict(effect="changed", fields=said("changed", dict(ok=str(count), failed="0", max_picture_ms=[1, 5000]))), after=seen(EMPTY))
 
 
 DRAW_BLOCKS = [draw("clear", EMPTY), draw("fillrect 8 8 24 16 on", LEFT), draw("fillrect 100 40 20 20 on", BLOCKS)]
 READY = ask("status", state="READY", power="on", control="known", synced="yes", bright="no")
+BRIGHT = ask("status", bright="yes", dark_in_ms=[1, 10000])
+OFF = dict(power="off", control="unknown", synced="no")        # then only init brings the panel back
 LOST = dict(power="unknown", control="unknown", synced="no")
 # not the settings of a start, so that a driver or an ESP32 that starts again is seen
 SET_OTHER = [put("contrast 200", contrast="200"), put("flipx on", flip_x="on"), put("flipy on", flip_y="on"), put("zoom on", zoom="on"),
              put("fade blink 15", fade="blink", fade_step="15"), put("scrollarea 8 40", area_top="8", area_rows="40")]
+SELFTEST = "storage probe drawing flush power settings scroll page_buffer".split()
 SCROLLS = ["scrollh left 0 7 7", "scrollh right 2 3 0", "scrollv left 0 7 7 1", "scrollv right 0 7 4 63", "scroll up 0 7 7 1 0 127", "scroll left 0 7 7 0 8 99"]
 
 
 # ---------------------------------------------------------------- cases
 def panel(name, *steps, **more):
-    """After this case "off" makes the panel dark again, with the settings of the start."""
-    return dict(id=name, kind="check", state=["cfg"], restore=["off"], steps=list(steps), **more)
+    """What this case changes, "init" puts back: an empty picture and the settings of the start."""
+    return dict(id=name, kind="check", state=["cfg"], steps=list(steps), **more)
 
 
-def setting(name, field, values, *during):
+def setting(name, field, way, values, *during):
     """One setting, which its own command puts back."""
-    return dict(id=name, kind="write", state=["cfg"], field=field, test_values=values, during=list(during))
+    return dict(id=name, kind="write", state=["cfg"], field=field, set={field: way}, test_values=values, during=list(during))
 
 
-def dark(bench):
-    """Whatever somebody typed before. Nobody can put an old picture back, so a run begins and ends with an empty one."""
-    return panel("dark", ask(f"addr {bench['probe']['addr']}"), ask("init", effect="changed"), free=CFG)
+def empty(name, *steps):
+    """Whatever was there before. Nobody can put an old picture back, so a run begins and ends with an empty one."""
+    return panel(name, *steps, free=CFG)
+
+
+def start(bench):
+    return [ask(f"addr {bench['probe']['addr']}"), ask("init", effect="changed")]
 
 
 # ---------------------------------------------------------------- the plan "picture", for a person in front of the panel
@@ -162,14 +181,23 @@ LOOKS = [("testpic", "upright"), *((f"testpic {name}", look) for name, look in d
     both="moves left and up", move="cut on the left", parts="upright").items()), ("pattern checker 8", "checkerboard"), ("fill", "all bright"), ("allon on", "all bright")]
 ANSWERS = list(dict.fromkeys(look for _, look in LOOKS)) + ["nothing", "something else"]
 QUESTION = "What does the panel show? The test picture is a frame with TOP LEFT in it, a disc below on the right and a line below on the left."
+# no answer of the list, so the runner takes it for a question that nobody has answered, and not for a fault of the panel
+SOON = " Look at once, it goes dark after 10 s. If you have looked later, type: too late"
+BRIGHT_LOOKS = ("dark on bright", "all bright")
+
+
+def shown(command, look):
+    """A picture and its question, and what the next one needs."""
+    name = command.replace(" ", "_")
+    return [dict(id=name, kind="person", command=command, question=QUESTION + SOON * (look in BRIGHT_LOOKS), answers=ANSWERS, answer=look, off=dict(command="off", answer="nothing")),
+            empty(f"{name}_end", ask("init", effect="changed"), ask("cfg", more=dict(same="start")))]
 
 
 def picture(bench):
+    """Each case needs the right for settings. Without it nothing is left, and the run is BLOCKED."""
     return dict(
         library="SSD1315", chip="SSD1315", start_writes="settings,picture", commands=COMMANDS,
-        cases=[dark(bench), dict(id="start", kind="check", command="cfg", save="start"),
-               *(dict(id=command.replace(" ", "_"), kind="person", command=command, question=QUESTION, answers=ANSWERS, answer=look, off=dict(command="off", answer="nothing")) for command, look in LOOKS),
-               dict(id="end", kind="check", command="cfg", same="start")],
+        cases=[empty("start", *start(bench), ask("cfg", more=dict(save="start"))), *(case for command, look in LOOKS for case in shown(command, look))],
         not_tested=[("settings, bus and operations", "the plan normal has them")])
 
 
@@ -177,13 +205,12 @@ def picture(bench):
 def normal(bench):
     address, others = bench["probe"]["addr"], [x["addr"] for x in bench["other_devices"]]
     everybody, second = sorted([address, *others]), "0x3d" if address == "0x3c" else "0x3c"
-    empty = next(a for a in (second, "0x77", "0x76", "0x75") if a not in everybody)
+    nobody = next(a for a in (second, "0x77", "0x76", "0x75") if a not in everybody)
     return dict(
         library="SSD1315", chip="SSD1315", start_writes="settings,picture", commands=COMMANDS,
-        config=dict(set=dict(contrast="contrast {contrast}", invert="invert {invert}", flip_x="flipx {flip_x}", flip_y="flipy {flip_y}", all_on="allon {all_on}", zoom="zoom {zoom}",
-                             power={"on": "display on", "off": "display off", "unknown": "off", "starting": "off"})),
+        config=dict(set={name: "init" for name in reversed(CFG)}),         # the last ones have no case of the kind write, so init is the first command that goes out
         cases=[
-            dark(bench),
+            empty("dark", *start(bench)),
             dict(id="start", kind="check", steps=[
                 ask("cfg", power="on", control="known", synced="yes", scroll="off", all_on="off", more=dict(save="start")), ask("status", job="none"),
                 ask("profile", width=str(WIDTH), height=str(HEIGHT)), ask("health", online="yes", failures="0"),
@@ -194,16 +221,16 @@ def normal(bench):
                 ask("health", more=dict(save="health")),
                 dict(command="scan", job=True, limit_ms=60000, expect=dict(fields=dict(
                     found=str(len(everybody)), **{f"addr.{i}" if others else "addr": a for i, a in enumerate(everybody)}))),
-                ask("probe", addr=address, identity="none"), ask(f"probe {address}", addr=address), ask(f"probe {empty}", "I2C_NACK_ADDR"),
+                ask("probe", addr=address, identity="none"), ask(f"probe {address}", addr=address), ask(f"probe {nobody}", "I2C_NACK_ADDR"),
                 dict(command="health", same="health")]),                    # none of them counts
             # ------------------------------------------------ settings
-            setting("contrast", "contrast", ["1", "255"], put("contrast 2", contrast="2"), put("recover")),
-            setting("invert", "invert", ["on", "off"], ask("status", bright="yes", dark_in_ms=[1, 10000]), put("recover")),
-            setting("allon", "all_on", ["on", "off"], ask("status", bright="yes", dark_in_ms=[1, 10000]), put("recover", all_on="off"), ask("status", bright="no")),
-            setting("flipx", "flip_x", ["on", "off"], put("recover")),
-            setting("flipy", "flip_y", ["on", "off"], put("recover")),
-            setting("zoom", "zoom", ["on", "off"], put("recover", zoom="off")),
-            setting("power", "power", ["off", "on"], ask("status", bright="no", power="off"), put("display on", power="on"), put("display off", power="off")),
+            setting("contrast", "contrast", "contrast {contrast}", ["1", "255"], put("contrast 2", contrast="2"), put("recover")),
+            setting("invert", "invert", "invert {invert}", ["on", "off"], BRIGHT, put("recover")),
+            setting("allon", "all_on", "allon {all_on}", ["on", "off"], BRIGHT, put("recover", all_on="off"), ask("status", bright="no")),
+            setting("flipx", "flip_x", "flipx {flip_x}", ["on", "off"], put("recover")),
+            setting("flipy", "flip_y", "flipy {flip_y}", ["on", "off"], put("recover")),
+            setting("zoom", "zoom", "zoom {zoom}", ["on", "off"], put("recover", zoom="off")),
+            setting("power", "power", {"on": "display on", "off": "display off", "unknown": "init", "starting": "init"}, ["off", "on"], ask("status", bright="no", power="off"), put("display on", power="on"), put("display off", power="off")),
             panel("fade", put("fade out 4", fade="out", fade_step="4"), put("fade blink 15", fade="blink", fade_step="15"), put("fade off", fade="off", fade_step="0"),
                   put("fade blink 0", fade="blink"), put("recover", fade="off")),
             # ------------------------------------------------ pictures
@@ -218,15 +245,20 @@ def normal(bench):
                   *(draw(f"pattern columns {n}", every_second(lambda x, y: x // n)) for n in (1, 8, 64)), *(draw(f"pattern rows {n}", every_second(lambda x, y: y // n)) for n in (1, 8, 32))),
             panel("text", draw("text HH", columns(0, 0, *LETTER_H, 0, *LETTER_H)), draw("textat 10 20 H", columns(0, 0, *LETTER_H, 0, *LETTER_H) | columns(10, 20, *LETTER_H)),
                   draw("text H", columns(0, 0, *LETTER_H)), draw("char 0 0 72 off", EMPTY), draw("char 100 40 72 on", columns(100, 40, *LETTER_H))),
-            panel("flush", *DRAW_BLOCKS, ask("flush", bytes="0", transfers="0"), put("flush all", dict(bytes="1024")), put("flushrect 0 0 64 8", dict(bytes="64")), put("flushrect 120 0 50 64", dict(bytes="64"))),
+            panel("flush", *DRAW_BLOCKS, ask("flush", bytes="0", transfers="0"), put("flush all", dict(bytes="1024")), put("flushrect 0 0 64 8", dict(bytes="64")), put("flushrect 120 0 50 64", dict(bytes="64")),
+                  ask("flushrect 200 0 8 8", bytes="0", transfers="0")),
             # the same picture after each change
             panel("testpic", ask("testpic", effect="changed"), ask("cfg", more=dict(save="testpic")),
                   *(step for name, fields in VARIANTS.items() for step in (ask(f"testpic {name}", effect="changed", more=dict(job=True)), only_changed(fields.split()))), own=CFG),
             panel("parts", *(step for n in (1, 3, 8) for step in (
                 *DRAW_BLOCKS, put(f"init {n}", pages=str(n), **seen(EMPTY)), ask(f"buffer {n}" if n < 8 else "cancel", "INVALID_CONFIG" if n < 8 else "OK"), draw("fillrect 8 8 24 16 on", LEFT), put("init", pages="8", **seen(EMPTY)))),
-                put("init 1", pages="1"), *refused("UNSUPPORTED", "flush all", "flushrect 0 0 8 8", "move left 0 7 0 127"), put("init", pages="8")),
-            dict(id="bright", kind="check", state=["cfg"], restore=["off"], steps=[
-                draw("fill", ALL), ask("status", bright="yes", dark_in_ms=[1, 10000]), dict(wait_ms=8000, after={}), dict(wait_ms=3000, after=seen(EMPTY)), ask("status", bright="no", state="READY")]),
+                put("init 1", pages="1"), *refused("UNSUPPORTED", "flush all", "flushrect 0 0 8 8", "move left 0 7 0 127", "selftest"), ask("flipx on", effect="changed", draw_again="yes"),
+                put("fillrect 8 8 24 16 on", flip_x="on", synced="yes", **seen(LEFT)), put("scrollh left 0 7 7", scroll="on"), put("scroll stop", dict(draw_again="yes"), scroll="off", synced="no")),
+            panel("off", ask("cfg", more=dict(save="off")), *SET_OTHER, draw("fill", ALL), BRIGHT,
+                  *(2 * [ask("off", effect="changed"), ask("cfg", more=dict(same="off", free=list(OFF)), **OFF)]), ask("status", state="UNINIT", bright="no"), ask("probe", addr=address),
+                  *refused("NOT_INITIALIZED", "pixel 0 0 on", "flush all", "display on"), *refused("CONTROL_STATE_UNKNOWN", "selftest"), ask("init", effect="changed"), ask("cfg", more=dict(same="off")), READY, own=CFG),
+            # the console ends a bright picture by itself, as off does
+            panel("bright", draw("fill", ALL), BRIGHT, dict(command="status", until=dict(bright="no"), tries=60, wait_ms=500, after=dict(**OFF, **seen(EMPTY))), ask("status", state="UNINIT"), put("init", power="on", control="known", synced="yes"), READY),
             # ------------------------------------------------ motion
             panel("scroll", *DRAW_BLOCKS, *(step for command in SCROLLS for step in (put(command, scroll="on"), *refused("STATE_ERROR", "pixel 0 0 on", "move left 0 7 0 127"), put("scroll stop", scroll="off"))),
                   *(step for way in ("left", "up", "both") for step in (*by_hand(f"own scroll {way}", 3, scroll="on"), put("scroll stop", scroll="off"))),
@@ -240,10 +272,11 @@ def normal(bench):
             panel("init", *SET_OTHER, *DRAW_BLOCKS, ask("init", effect="changed"), ask("cfg", more=dict(same="start")), READY),
             panel("shutdown", put("shutdown", power="off", control="unknown"), *refused("NOT_INITIALIZED", "display on", "pixel 0 0 on"), ask("status", state="UNINIT"), put("recover", power="on", control="known"), READY),
             panel("busrecover", *DRAW_BLOCKS, put("busrecover confirm"), ask("probe", addr=address)),
-            panel("selftest", *SET_OTHER[:-1], *DRAW_BLOCKS, dict(command="selftest", job=True, limit_ms=30000, expect=dict(effect="changed", fields=dict(restored="no")), after={}), READY),
-            dict(id="address", kind="check", state=["cfg", "addr"], own=["addr", "used"], restore=["addr {addr}", "init", "off"], steps=[
+            panel("selftest", *SET_OTHER[:-1], *DRAW_BLOCKS, dict(command="selftest", job=True, limit_ms=30000, after={}, expect=dict(effect="changed", fields=dict(
+                restored="no", rows=str(len(SELFTEST)), **{f"passed.{i}": name for i, name in enumerate(SELFTEST)}))), READY),
+            dict(id="address", kind="check", state=["cfg", "addr"], own=["addr", "used"], restore=["addr {addr}", "init"], steps=[
                 *([] if second in others else [                            # never binds the driver to a device that answers there
-                    ask(f"probe {second}", "I2C_NACK_ADDR"), ask(f"addr {second}", addr=second, used=address), READY, ask("own attach"), ask("addr", addr=second, used=second), ask("own", attached="yes", initialized="no")]),
+                    ask(f"probe {second}", "I2C_NACK_ADDR"), ask(f"addr {second}", addr=second, used=address), READY, ask("own attach", effect="changed"), ask("addr", addr=second, used=second), ask("own", attached="yes", initialized="no")]),
                 ask(f"addr {address}"), put("init"), ask("addr", addr=address, used=address), READY]),
             # ------------------------------------------------ operations that "own poll" moves on
             panel("cancel", dict(command="own sleep", job="steps"), ask("own poll 0", operation_state="active"), ask("cancel", stopped="own sleep"),
@@ -256,9 +289,9 @@ def normal(bench):
             panel("owner", ask("cfg", more=dict(save="owner")), *SET_OTHER[:2], *DRAW_BLOCKS, ask("own detach"), ask("own", attached="no", initialized="no"), *refused("NOT_INITIALIZED", "probe", "contrast 1"),
                   ask("own attach"), ask("own", attached="yes", initialized="no"), *by_hand("own init", 17, polls=3), ask("cfg", power="off", more=dict(same="owner", free=["power", "synced"])),
                   *by_hand("own resync", 42, polls=10, wait_ms=150), ask("cfg", more=dict(same="owner")), READY, own=CFG),
-            panel("own", put("flipx off", flip_x="off"), *DRAW_BLOCKS, *by_hand("own sleep", 1, power="off"), *by_hand("own wake", 1, wait_ms=150, power="on"), READY,
+            panel("own", ask("profile", more=dict(save="profile")), put("flipx off", flip_x="off"), *DRAW_BLOCKS, *by_hand("own sleep", 1, power="off"), *by_hand("own wake", 1, wait_ms=150, power="on"), READY,
                   *by_hand("own move left", 1, wait_ms=50, synced="no", **seen(moved(BLOCKS, -1))), *by_hand("own flush", 24, polls=3, synced="yes"), *by_hand("own move right", 1, wait_ms=50, synced="no", **seen(BLOCKS)),
-                  *by_hand("own resync", 42, polls=10, wait_ms=150, synced="yes"), *by_hand("own shutdown", 2, power="off", control="unknown"), *by_hand("own resync", 42, polls=10, wait_ms=150, power="on", control="known"),
+                  *by_hand("own resync", 42, polls=10, wait_ms=150, synced="yes"), *by_hand("own shutdown", [1, 2], judge=pump_off, power="off", control="unknown"), *by_hand("own resync", 42, polls=10, wait_ms=150, power="on", control="known"),
                   ask("own poll 1", "NO_JOB"), READY),
             # ------------------------------------------------ commands that must do nothing
             dict(id="refused", kind="check", steps=[
@@ -268,15 +301,17 @@ def normal(bench):
                            "scrollh left 0 8 0", "scrollarea 0 65", "own poll 9", "own scroll right", "stress 0", "testpic all"),
                   *refused("INVALID_CONFIG", "scrollh left 5 2 0", "move left 5 2 0 127", "scrollarea 40 40"), *refused("BUFFER_TOO_SMALL", "bitmap 0 0 8 8 3c42"), dict(wait_ms=0, after={})),
             panel("refused_cmd", *refused("CONFIRM_MISSING", "cmd a5"), *refused("BAD_ARGUMENT", "cmd a confirm"), dict(wait_ms=0, after={})),
-            dict(id="refused_bus", kind="check", state=["cfg"], restore=["off"], steps=[*refused("CONFIRM_MISSING", "busrecover"), dict(wait_ms=0, after={})]),
+            panel("refused_bus", *refused("CONFIRM_MISSING", "busrecover"), dict(wait_ms=0, after={})),
             # ------------------------------------------------ for a long time
-            dict(id="pictures", kind="soak", state=["cfg"], restore=["off"], cycles=5, cycle_ms=30000, fresh="each answer OK says that the bus took the bytes, the panel cannot be read", cycle=[
+            dict(id="pictures", kind="soak", state=["cfg"], cycles=5, cycle_ms=30000, fresh="each answer OK says that the bus took the bytes, the panel cannot be read", cycle=[
                 *SET_OTHER, *DRAW_BLOCKS, put("display off", power="off"), put("display on", power="on"), stress(20), put("recover", zoom="off", fade="off", fade_step="0", area_top="0", area_rows="64"),
                 ask("health", failures="0", total_failed="0"), READY]),
             dict(id="end", kind="check", steps=[ask("cfg", more=dict(same="start")), ask("health", online="yes", failures="0")]),
         ],
         not_tested=[(f"picture of {command!r}", "nobody looked, the plan picture asks a person") for command, _ in LOOKS] + [
             ("RAM of the panel", "the chip cannot be read over I2C, so only what was sent is known"),
+            ("electrical settings", "profile shows charge pump, reference current, pre-charge and the others, nobody compares them with the module"),
+            ("first start", "the firmware starts the panel before the run, and the run does not ask whether that was good"),
             ("supply of the panel", "a panel that had no power for a moment answers like a good one"),
             ("missing panel", "nobody knows what a write without an answer has done, so only the PC test has it"),
             ("other sizes than 128x64", "the plan draws for this one"),

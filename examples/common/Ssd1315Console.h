@@ -42,8 +42,18 @@ class Ssd1315Console {
   /// The pixels that the driver has sent or will send.
   struct Picture {
     uint32_t lit = 0, crc = 0;
-    void add(const uint8_t* bytes, size_t size);
+    uint32_t upper = 0;  // those of the upper half, which zoom shows on the whole panel
+    size_t size = 0;
+    void add(const uint8_t* bytes, size_t count, const SSD1315::Config& panel);
   };
+  /// What this console has done to the panel at one address.
+  struct Panel {
+    bool isOn = false;      // "display on" went out, and no "off" has worked since
+    bool isOff = false;     // "off" has worked, and no "display on" went out since
+    bool isBright = false;  // more than half of its pixels are on, or nobody is sure that it is darker now
+    uint32_t brightSince = 0;
+  };
+  Panel& panelAt(uint8_t address) { return panels_[address & 1]; }  // 0x3C or 0x3D
 
   const Ssd1315Board board;
   const testkit::Identity identity;
@@ -51,11 +61,12 @@ class Ssd1315Console {
   ReportedBus bus;
   SSD1315::SSD1315 display;
   uint8_t selected = board.panel.i2cAddress;  // for the next init
-  uint8_t used = board.panel.i2cAddress;      // of the last one
   uint32_t requestId = 0;
+  uint32_t transfers = 0, dataBytes = 0;      // that went to the panels
   Picture painted;                            // of a page buffer, which only holds a part of it
-  bool isBright = false;
-  uint32_t brightSince = 0;
   uint8_t frame[1024] = {};
   uint8_t saved[1024] = {};                   // the picture during a selftest
+
+ private:
+  Panel panels_[2];
 };

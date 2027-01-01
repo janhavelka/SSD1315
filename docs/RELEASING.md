@@ -30,6 +30,17 @@ completed `[Unreleased]` entries into the matching dated changelog section and
 leave an empty `[Unreleased]` section for subsequent work. If the intended
 version is already prepared, check it without bumping it again.
 
+The transcript of the console test shows the version, so a new version needs it again:
+
+```powershell
+.\scripts\pio.cmd test -e native_console
+.\.pio\build\native_console\program.exe --write
+git diff --stat -- README.md test/test_console/session.txt
+```
+
+The first line fails on the old transcript, and the second one must only change the lines
+with the version in `test/test_console/session.txt`. `README.md` must stay as it is.
+
 Then check tag availability and validate the prepared tree:
 
 ```powershell
@@ -79,7 +90,7 @@ earlier release commit by SHA. Record the URL, cause and fixing commit for
 each failed run.
 
 ```powershell
-git add -- library.json include/ssd1315/Version.h idf_component.yml Doxyfile CHANGELOG.md
+git add -- library.json include/ssd1315/Version.h idf_component.yml Doxyfile CHANGELOG.md test/test_console/session.txt
 if ($LASTEXITCODE -ne 0) { throw "Release staging failed" }
 git diff --cached --check
 if ($LASTEXITCODE -ne 0) { throw "Staged release whitespace check failed" }

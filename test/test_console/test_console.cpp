@@ -63,7 +63,16 @@ void test_the_documents_are_true() {
 }
 
 // ---------------------------------------------------------------- the picture
-/// "Dark and as at the start" from every state. The chip says what it has, not the driver.
+/// Panel and pump are off, and nothing else is another one.
+std::string darkOf(FakePanel p) {
+  p.isOn = false, p.pump = 0x10;
+  return settingsOf(p);
+}
+/// From here on a panel that goes on is a fault.
+void staysDark(Bench& b, const std::string& after) {
+  b.bus.afterTransfer = [&b, after] { check(!b.chip.isOn, "the panel goes on after " + after); };
+}
+/// "off" only takes away: panel and pump off with its first transfer, and never on again. Then init gives the start.
 void test_off_works_in_every_state() {
   const std::string start = Bench().settings();
   const Lines STATES[] = {
@@ -73,10 +82,13 @@ void test_off_works_in_every_state() {
   for (const Lines& lines : STATES) {
     Bench b;
     b.type(lines);
-    const uint32_t first = b.bus.transfers + 1;
-    b.bus.afterTransfer = [&] { check(b.bus.transfers != first || !b.chip.isOn, "the first transfer of off must make the panel dark"); };
+    const std::string dark = darkOf(b.chip);
+    staysDark(b, "off");
     const std::string text = b.rig.say("off");
-    check(isGoodEnd(text, "off") && b.settings() == start, "off after " + lines.back() + "\n" + b.settings(), text);
+    check(isGoodEnd(text, "off") && has(text, "effect=changed, verified=no") && b.settings() == dark, "off after " + lines.back() + "\n" + b.settings() + "\n" + dark, text);
+    check(has(b.rig.say("status"), "state: UNINIT\n  panel: off\n") && has(b.rig.say("probe"), "answers at: 0x3c") && has(b.rig.say("fill"), "NOT_INITIALIZED"), "it must wait for init after " + lines.back());
+    b.rig.wait(30000);
+    check(b.settings() == dark, "something runs by itself after off after " + lines.back());
     b.bus.afterTransfer = nullptr;
     b.rig.say("addr 0x3c\ninit");
     check(b.settings() == start, "init after off brings back " + lines.back() + "\n" + b.settings());
@@ -85,12 +97,23 @@ void test_off_works_in_every_state() {
     Bench b;
     b.type({"allon on", "testpic"});
     const std::string text = b.rig.say(line, {"off"});
-    check(isGoodEnd(text, "off") && b.settings() == start, std::string("off during ") + line + "\n" + b.settings(), text);
+    check(isGoodEnd(text, "off") && b.settings() == darkOf(b.chip), std::string("off during ") + line + "\n" + b.settings(), text);
+    b.rig.say("init");
+    check(b.settings() == start, std::string("init after off during ") + line);
+  }
+}
+/// A bus error has cut a command before "off", and the panel waits for its bytes over the Stop.
+void test_off_works_after_a_cut_command() {
+  constexpr uint8_t CUT[] = {0x00, 0x29, 0x00};  // the longest one lacks seven bytes, then six
+  for (const size_t size : {2, 3}) {
+    Bench b;
+    b.rig.say("testpic");
+    b.chip.write(CUT, size, true);
+    check(isGoodEnd(b.rig.say("off"), "off") && !b.chip.isOn && b.chip.pump == 0x10, "off is lost behind a command with " + std::to_string(size - 1) + " bytes", b.settings());
   }
 }
 /// One lost transfer before "off", and "off" itself is tried again by the person.
 void test_off_works_after_a_lost_transfer() {
-  const std::string start = Bench().settings();
   for (const bool chipHears : {false, true}) {
     for (const char* const line : {"fill", "allon on", "scrollh left 0 7 0", "move left 0 7 0 127", "init", "init 1", "recover"}) {
       for (uint32_t lost = 0; lost < 45; lost += 3) {
@@ -100,9 +123,11 @@ void test_off_works_after_a_lost_transfer() {
         b.bus.failFrom = b.bus.transfers + lost;
         b.bus.failures = 1;
         b.rig.say(line);
-        b.bus.failures = 0;
+        b.bus.failFrom = b.bus.transfers;  // and the one of "off" too
+        check(has(b.rig.say("off"), "[E] off: I2C_TIMEOUT"), std::string("a lost off is not told after ") + line);
+        staysDark(b, line);
         const std::string text = b.rig.say("off");
-        check(isGoodEnd(text, "off") && b.settings() == start, std::string("off after a lost transfer in ") + line, text);
+        check(isGoodEnd(text, "off") && b.settings() == darkOf(b.chip), std::string("off after a lost transfer in ") + line, text);
       }
     }
   }
@@ -113,22 +138,49 @@ void test_a_bright_picture_goes_out_by_itself() {
     bool isBright;
   } CASES[] = {{{"fill"}, true}, {{"allon on"}, true}, {{"invert on"}, true}, {{"testpic", "invert on"}, true}, {{"fillrect 0 0 128 33 on"}, true}, {{"init 1", "fill"}, true},
                {{"fill", "scrollh left 0 7 0"}, true}, {{"display off", "allon on", "display on"}, true}, {{"cmd a5 confirm", "recover", "fill"}, true},
-               {{"testpic"}, false}, {{"fillrect 0 0 128 32 on"}, false}, {{"fill", "invert on"}, false}, {{"fill", "display off"}, false}, {{"pattern checker 8"}, false}};
-  const std::string start = Bench().settings();
+               {{"fill", "own attach"}, true}, {{"fill", "own detach"}, true}, {{"fill", "cmd e3 confirm"}, true}, {{"fillrect 0 0 128 17 on", "zoom on"}, true}, {{"init 3", "fillrect 0 0 128 17 on", "zoom on"}, true},
+               {{"fillrect 0 32 128 32 on", "zoom on"}, false}, {{"fillrect 0 0 128 17 on", "zoom on", "invert on"}, false},
+               {{"testpic"}, false}, {{"fillrect 0 0 128 32 on"}, false}, {{"fill", "invert on"}, false}, {{"fill", "display off"}, false}, {{"pattern checker 8"}, false}, {{"fill", "shutdown"}, false},
+               {{"cmd a5 confirm"}, false}, {{"fill", "fillrect 0 0 128 16 off", "zoom on"}, false}};
   for (const auto& c : CASES) {
     Bench b;
     b.type(c.lines);
     const std::string before = b.settings();
-    b.rig.wait(9000);
+    b.rig.wait(9700);
     check(b.settings() == before, "it is over too early: " + c.lines.back());
-    b.rig.wait(2000);
-    check(b.settings() == (c.isBright ? start : before), c.lines.back(), b.settings());
-    check(has(b.rig.say("status"), "bright: no") && b.console.display.getSettings().initialized, c.lines.back());
+    const std::string dark = darkOf(b.chip);
+    staysDark(b, c.lines.back());
+    b.rig.wait(30000);
+    check(b.settings() == (c.isBright ? dark : before), c.lines.back(), b.settings());
+    check(has(b.rig.say("status"), "bright: no"), c.lines.back());
+  }
+}
+/// The answer to a change can be lost, before or after the panel took it. What may be bright goes out, and a darker picture counts when it is there.
+void test_a_picture_that_may_be_bright_goes_out() {
+  const struct {
+    Lines before;
+    const char* line;
+    bool isBright;  // also if the panel has not heard it, because nobody knows
+  } CASES[] = {{{"testpic"}, "allon on", true}, {{"testpic"}, "invert on", true}, {{"fillrect 0 0 128 17 on"}, "zoom on", true}, {{}, "fill", true}, {{"fill"}, "clear", true}, {{"fill"}, "invert on", true},
+               {{"fill"}, "recover", true}, {{"init 2", "fill"}, "clear", true}, {{"fill", "zoom on"}, "fillrect 0 0 128 32 off", true}, {{"testpic"}, "contrast 200", false}, {{}, "zoom on", false}};
+  for (const auto& c : CASES) {
+    for (const bool chipHears : {false, true}) {
+      for (const uint32_t lost : {0, 5}) {
+        Bench b;
+        b.type(c.before);
+        b.bus.chipHears = chipHears;
+        b.bus.failFrom = b.bus.transfers + lost;
+        b.bus.failures = 1;
+        if (isOk(b.rig.say(c.line))) break;  // fewer transfers
+        const bool wasOn = b.chip.isOn;
+        b.rig.wait(11000);
+        check(b.chip.isOn == (wasOn && !c.isBright), std::string("after a lost transfer in ") + c.line + " of " + (c.before.empty() ? "the start" : c.before.back()), b.rig.say("status"));
+      }
+    }
   }
 }
 /// Commands do not start the time again, and the picture goes out also if the panel does not hear the first try.
 void test_a_bright_picture_goes_out_without_rest() {
-  const std::string start = Bench().settings();
   Bench b;
   b.rig.say("fill");
   for (int i = 0; i < 9; ++i) {
@@ -141,15 +193,70 @@ void test_a_bright_picture_goes_out_without_rest() {
   check(b.chip.ram[2][2] == 0xFF, "the panel is dead");
   b.bus.isDead = false;
   b.rig.wait(11000);
-  check(b.settings() == start, "it still shines", b.settings());
+  check(!b.chip.isOn && b.chip.pump == 0x10, "it still shines", b.settings());
   check(count(b.rig.say("status"), "bright: no") == 1, "status");
 
-  Bench own;
-  own.rig.say("fill");
-  const std::string text = own.rig.ask("own resync");
-  check(has(text, " code=DRIVER_CANCELLED ") && own.ms < 15000, "a job by hand holds a bright picture", text);
-  own.rig.wait(100);
-  check(own.settings() == start, "it shines after a job by hand", own.settings());
+  // A lost "off" does not make it longer
+  Bench again;
+  again.rig.say("fill");
+  again.rig.wait(8000);
+  again.bus.failFrom = again.bus.transfers;
+  again.bus.failures = 1;
+  again.rig.say("off");
+  again.rig.wait(2500);
+  check(!again.chip.isOn, "it shines longer after a lost off");
+
+  // No job holds it, and the devices are found all the same
+  const std::pair<const char*, const char*> JOBS[] = {{"own resync", "DRIVER_CANCELLED"}, {"stress 100000", "DRIVER_CANCELLED"}, {"scan", "OK"}};
+  for (const auto& [job, code] : JOBS) {
+    Bench c;
+    c.type({"testpic", "allon on"});
+    uint32_t darkAt = 0;
+    c.bus.afterTransfer = [&] { darkAt = darkAt || c.chip.isOn ? darkAt : c.ms; };
+    c.bus.beforeProbe = [&] { c.ms += 200; };
+    const uint32_t since = c.ms;
+    const std::string text = c.rig.ask(job);
+    check(has(text, std::string(" code=") + code + " ") && has(text, " cmd=dark ") && !c.chip.isOn && darkAt - since < 11000, std::string("a bright picture in ") + job, text);
+  }
+}
+/// "cancel" and "off" are the last word: a job that would switch the panel on as its last step does not do it after them.
+void test_no_job_wakes_the_panel_after_a_stop() {
+  for (const char* const line : {"init 1", "display on", "testpic wake"}) {
+    const auto prepare = [&](Bench& b) {
+      if (line == std::string("display on")) b.rig.say("display off"), b.console.display.fillCheckerboard(8);
+      b.bus.afterTransfer = [&b] { b.ms += 6; };
+    };
+    Bench whole;
+    prepare(whole);
+    const uint32_t from = whole.bus.transfers;
+    check(isOk(whole.rig.say(line)) && whole.chip.isOn, line);
+    const uint32_t last = whole.bus.transfers - from;  // this one is "display on"
+    for (const char* const stop : {"cancel\n", "off\n"}) {
+      for (uint32_t at = line == std::string("testpic wake") ? last - 1 : 1; at < last; ++at) {
+        Bench b;
+        prepare(b);
+        b.bus.afterTransfer = [&] {
+          b.ms += 6;
+          if (b.bus.transfers - from == at) b.rig.type(stop);
+        };
+        const std::string text = b.rig.say(line);
+        check(has(text, "CANCELLED") && !b.chip.isOn, std::string(line) + " wakes the panel after transfer " + std::to_string(at) + " and " + stop, text);
+      }
+    }
+  }
+}
+/// The one picture that only a sleep and a wake can show: AEh, one second, AFh, and the picture stays.
+void test_wake_is_a_real_sleep() {
+  Bench b;
+  uint32_t sleptAt = 0, sleptMs = 0;
+  bool wasOn = true;
+  b.bus.afterTransfer = [&] {
+    if (wasOn && !b.chip.isOn) sleptAt = b.ms;
+    if (!wasOn && b.chip.isOn) sleptMs = b.ms - sleptAt;
+    wasOn = b.chip.isOn;
+  };
+  const std::string text = b.rig.say("testpic wake");
+  check(isOk(text) && b.chip.isOn && sleptMs >= 1000 && sleptMs < 1200, "the last sleep took ms: " + std::to_string(sleptMs), text);
 }
 /// A page buffer draws the picture in parts. The panel must get the same.
 void test_every_shape_is_the_same_with_a_page_buffer() {
@@ -212,16 +319,71 @@ void test_ok_comes_after_the_panel_has_the_picture() {
   check(has(b.rig.say("cfg"), "picture sent: no"), "cfg");
   check(isOk(b.rig.say("flush")) && b.chip.lit(9, 9), "flush does not send it again");
 }
-/// A refused drawing must not come with the next one.
+/// A refused drawing must not come with the next one, and a page buffer still knows what it has sent.
 void test_a_refused_drawing_changes_nothing() {
   const std::pair<const char*, const char*> CASES[] = {{"scrollh left 0 7 0", "scroll stop"}, {"invalidate", "recover"}, {"shutdown", "recover"}};
-  for (const auto& [before, after] : CASES) {
-    Bench b;
-    b.type({"testpic", before});
-    const std::string cfg = b.rig.say("cfg"), text = b.rig.say("fill");
-    check(has(text, "[E] fill: ") && has(text, "effect=none") && b.rig.say("cfg") == cfg, std::string("fill after ") + before, text);
-    check(isGoodEnd(b.rig.say(after), after) && !b.chip.lit(64, 32), std::string("fill comes with ") + after);
+  for (const char* const start : {"init", "init 2"}) {
+    for (const auto& [before, after] : CASES) {
+      for (const char* const line : {"fill", "text Hello", "bitmap 0 0 8 1 ff"}) {
+        Bench b;
+        b.type({start, "testpic", before});
+        const std::string cfg = b.rig.say("cfg"), text = b.rig.say(line);
+        check(has(text, "[E] ") && has(text, "effect=none") && b.rig.say("cfg") == cfg, std::string(line) + " after " + start + " and " + before, text);
+        if (start == std::string("init")) check(isGoodEnd(b.rig.say(after), after) && !b.chip.lit(64, 32), std::string(line) + " comes with " + after);
+      }
+    }
   }
+}
+/// Too few bytes: nothing is drawn or sent, also not what was there before.
+void test_a_short_bitmap_changes_nothing() {
+  for (const char* const start : {"init", "init 1"}) {
+    for (const char* const line : {"bitmap 0 0 8 8 3c42", "bitmap 0 0 9 1 ff", "bitmap 0 0 64 9 00", "bitmap 0 0 1 64 ff"}) {
+      Bench b;
+      b.type({start, "testpic"});
+      const std::string cfg = b.rig.say("cfg"), before = b.settings();
+      const uint32_t transfers = b.bus.transfers;
+      const std::string text = b.rig.say(line);
+      check(has(text, "[E] bitmap: BUFFER_TOO_SMALL") && has(text, "effect=none"), line, text);
+      check(b.bus.transfers == transfers && b.rig.say("cfg") == cfg && b.settings() == before, std::string(line) + " after " + start, text);
+    }
+    Bench b;
+    b.rig.say(start);
+    check(isOk(b.rig.say("bitmap 0 0 9 2 ff80ff80")) && b.chip.ram[0][8] == 3, "enough bytes");
+  }
+}
+/// With a page buffer nobody has the picture any more, and the answer says so.
+void test_who_must_draw_again() {
+  for (const char* const line : {"scroll stop", "flipx on"}) {
+    Bench whole;
+    whole.type({"testpic", "scrollh left 0 7 0"});
+    if (line != std::string("scroll stop")) whole.rig.say("scroll stop");
+    check(!has(whole.rig.say(line), "draw_again") && has(whole.rig.say("cfg"), "picture sent: yes"), line);
+    Bench parts;
+    parts.type({"init 2", "testpic", "scrollh left 0 7 0"});
+    if (line != std::string("scroll stop")) parts.type({"scroll stop", "testpic"});
+    const std::string text = parts.rig.say(line);
+    check(isGoodEnd(text, line) && has(text, "draw_again=yes") && has(parts.rig.say("cfg"), "picture sent: no"), line, text);
+    check(isOk(parts.rig.say("testpic")) && has(parts.rig.say("cfg"), "picture sent: yes"), std::string("testpic after ") + line);
+    whole.rig.say("testpic");
+    check(parts.settings() == whole.settings(), std::string("the picture after ") + line, parts.settings() + "\n" + whole.settings());
+    parts.bus.isDead = true;
+    check(!has(parts.rig.say(line), "draw_again"), std::string("nothing has changed after a failed ") + line);
+  }
+}
+/// The numbers are those of this command, not of the picture before.
+void test_flush_shows_what_it_has_sent() {
+  Bench b;
+  b.rig.say("testpic");
+  const std::pair<const char*, const char*> CASES[] = {{"flushrect 0 0 64 8", "sent: 64 bytes\n  transfers: 3"}, {"flushrect 0 64 8 8", "sent: 0 bytes\n  transfers: 0"}, {"flushrect 200 0 8 8", "sent: 0 bytes\n  transfers: 0"},
+                                                       {"flush all", "sent: 1024 bytes\n  transfers: 24"}, {"flush", "sent: 0 bytes\n  transfers: 0"}, {"flushrect 0 0 0 0", "sent: 0 bytes\n  transfers: 0"}};
+  for (const auto& [line, sent] : CASES) {
+    const uint32_t bytes = b.chip.dataBytes, transfers = b.bus.transfers;
+    const std::string text = b.rig.say(line);
+    check(has(text, sent) && has(text, "sent: " + std::to_string(b.chip.dataBytes - bytes) + " bytes") && has(text, "transfers: " + std::to_string(b.bus.transfers - transfers)), line, text);
+  }
+  b.bus.failFrom = b.bus.transfers + 5;  // column, page and data of two pages
+  b.bus.failures = 1;
+  check(has(b.rig.say("flush all"), "sent: 128 bytes\n  transfers: 6"), "lost bytes do not count");
 }
 
 // ---------------------------------------------------------------- settings
@@ -370,7 +532,7 @@ void test_selftest_says_when_it_cannot_put_the_settings_back() {
   b.bus.failFrom = b.bus.transfers + 100;
   b.bus.failures = UINT32_MAX / 2;
   const std::string text = b.rig.say("selftest");
-  check(has(text, "[E] selftest: I2C_TIMEOUT") && has(text, "cleanup=I2C_TIMEOUT"), "selftest on a bus that breaks", text);
+  check(has(text, "[E] selftest: I2C_TIMEOUT") && has(text, "cleanup=I2C_TIMEOUT") && !has(text, "were sent again"), "selftest on a bus that breaks", text);
   b.bus.failures = 0;
   check(isGoodEnd(b.rig.say("off"), "off"), "off");
 }
@@ -387,6 +549,53 @@ void test_selftest_wants_a_known_panel() {
   b.bus.failures = 1;
   b.type({"contrast 9"});
   check(has(b.rig.say("selftest"), "[E] selftest: CONTROL_STATE_UNKNOWN"), "selftest after a lost setting");
+}
+
+/// Nobody could put the picture of a page buffer back.
+void test_selftest_needs_the_whole_picture() {
+  Bench b;
+  b.type({"init 1", "testpic"});
+  const std::string before = b.settings(), cfg = b.rig.say("cfg");
+  const uint32_t transfers = b.bus.transfers;
+  const std::string text = b.rig.say("selftest");
+  check(has(text, "[E] selftest: UNSUPPORTED") && has(text, "use init") && has(text, "effect=none"), "selftest with a page buffer", text);
+  check(b.bus.transfers == transfers && b.settings() == before && b.rig.say("cfg") == cfg, "it has changed something");
+}
+/// Zoom shows the rows 0 to 19 of 40, so a part of a page.
+void test_zoom_shows_the_upper_half_of_the_rows() {
+  SSD1315::Config c = board::panel();
+  c.width = 72, c.height = 40;
+  for (const auto& [line, isBright] : {std::pair<const char*, bool>{"fillrect 0 8 72 12 on", true}, {"fillrect 0 12 72 28 on", false}}) {
+    Bench b(false, I2cLines::Free, c);
+    b.type({line, "zoom on"});
+    check(has(b.rig.say("status"), isBright ? "bright: yes" : "bright: no"), line);
+  }
+}
+/// Smaller panels have other COM pins, and some calls do not work there.
+void test_the_console_works_with_other_sizes() {
+  using Pins = SSD1315::ComPinsConfig;
+  const struct {
+    uint8_t width, height;
+    Pins pins;
+  } SIZES[] = {{128, 32, Pins::SEQUENTIAL_NO_REMAP}, {128, 16, Pins::SEQUENTIAL_NO_REMAP}, {96, 16, Pins::SEQUENTIAL_NO_REMAP}, {72, 40, Pins::ALTERNATIVE_NO_REMAP}, {64, 48, Pins::ALTERNATIVE_NO_REMAP}};
+  for (const auto& size : SIZES) {
+    SSD1315::Config c = board::panel();
+    c.width = size.width, c.height = size.height, c.comPins = size.pins;
+    const std::string name = std::to_string(size.width) + "x" + std::to_string(size.height);
+    Bench b(false, I2cLines::Free, c);
+    b.type({"contrast 200", "flipx on", "testpic"});
+    const auto visible = [&] {  // the chip has more RAM than such a panel shows
+      FakePanel p = b.chip;
+      for (int page = 0; page < 8; ++page) {
+        for (int x = 0; x < 128; ++x) p.ram[page][x] = page < c.height / 8 && x < c.width ? p.ram[page][x] : 0;
+      }
+      return settingsOf(p);
+    };
+    const std::string before = visible(), text = b.rig.say("selftest");
+    check(isGoodEnd(text, "selftest") && visible() == before, "selftest on a panel with " + name, text);
+    for (const char* const line : {"stress 9", "testpic parts", "testpic move", "testpic wake", "testpic up", "init 1", "fill"}) check(isOk(b.rig.say(line)), line + std::string(" on ") + name);
+    check(has(b.rig.say("status"), "bright: yes"), "fill is bright on " + name);
+  }
 }
 
 // ---------------------------------------------------------------- bus
@@ -409,15 +618,83 @@ void test_a_stuck_bus_is_told_at_the_start() {
   check(has(sda.startText, "SDA stays low"), "SDA", sda.startText);
   check(has(scl.startText, "SCL stays low") && scl.bus.transfers == 0, "SCL", scl.startText);
 }
+/// No panel stays on alone: before the driver goes to another address, and with "off" and after 10 s at the address where the panel is.
+void test_a_panel_at_the_other_address_does_not_stay_on() {
+  const Lines RESYNC(20, "own poll 8");
+  for (const char* const line : {"init", "init 2", "own attach"}) {  // nobody has the address 0x3D
+    Bench b;
+    b.type({"fill", "addr 0x3d"});
+    check(b.chip.isOn, "addr sends nothing");
+    b.bus.afterTransfer = [&] { check(!b.chip.isOn && b.chip.pump == 0x10, std::string("the panel must go off before anything else in ") + line); };
+    const std::string text = b.rig.say(line);
+    check(!b.chip.isOn && has(text, "[I] dark\n  addr: 0x3c\n  why: left\n  result: OK\n"), std::string("the panel at the old address after ") + line, text);
+    check(isGoodEnd(b.rig.say("off"), "off") && has(b.rig.say("probe"), "answers at: 0x3c"), "off without a panel at the new address");
+  }
+  for (const Lines& way : {Lines{"init"}, Lines{"own attach", "own resync"}, Lines{"own detach", "testpic invert"}}) {  // two panels
+    for (const bool isOff : {false, true}) {
+      Bench b;
+      FakePanel second;
+      second.address = 0x3D;
+      b.bus.second = &second;
+      b.type({"fill", "addr 0x3d"});
+      for (const std::string& line : way) b.rig.say(line, line == "own resync" ? RESYNC : Lines{});
+      check(!b.chip.isOn && second.isOn, "only one of two panels is on after " + way.back());
+      b.rig.say("allon on");
+      const std::string before = b.settings();
+      if (isOff) check(isGoodEnd(b.rig.say("off"), "off"), "off");
+      else b.rig.wait(11000);
+      check(!second.isOn && second.pump == 0x10 && b.settings() == before, (isOff ? "off after " : "10 s after ") + way.back(), settingsOf(second));
+      check(has(b.rig.say("probe"), "answers at: 0x3d") && isGoodEnd(b.rig.say("init"), "init") && second.isOn && !b.chip.isOn, "init goes on at 0x3D");
+    }
+  }
+  // The old panel does not hear it: the new one works, and the old one gets its 10 s
+  Bench b;
+  FakePanel second;
+  second.address = 0x3D;
+  b.bus.second = &second;
+  b.type({"fill", "addr 0x3d"});
+  b.bus.failFrom = b.bus.transfers;
+  b.bus.failures = 1;
+  const std::string text = b.rig.say("init");
+  check(isGoodEnd(text, "init") && has(text, "result: I2C_TIMEOUT") && b.chip.isOn && second.isOn && has(b.rig.say("status"), "bright: yes"), "the old panel did not hear it", text);
+  b.rig.wait(11000);
+  check(!b.chip.isOn && second.isOn && has(b.rig.say("status"), "state: READY") && has(b.rig.say("status"), "bright: no"), "the 10 s of the old panel");
+}
+/// Two panels are on, and "off" goes to both, also when one of them does not hear it.
+void test_off_goes_to_both_panels() {
+  Bench b;
+  FakePanel second;
+  second.address = 0x3D;
+  b.bus.second = &second;
+  b.bus.failFrom = b.bus.transfers;
+  b.bus.failures = 1;
+  b.type({"addr 0x3d", "init"});
+  check(b.chip.isOn && second.isOn, "two panels are on");
+  b.bus.failFrom = b.bus.transfers;
+  const std::string text = b.rig.say("off");
+  check(has(text, "[E] off: I2C_TIMEOUT") && !b.chip.isOn && second.isOn, "the first of two did not hear off", text);
+  check(isGoodEnd(b.rig.say("off"), "off") && !second.isOn, "off again");
+}
+/// Only 0x3D is there. Nobody asks 0x3C, where this console has never switched on anything.
+void test_off_leaves_the_empty_address_alone() {
+  Bench b(true);
+  b.bus.isDead = false;
+  b.chip.address = 0x3D;
+  check(isGoodEnd(b.rig.say("addr 0x3d\ninit"), "init"), "init at 0x3D");
+  const std::string text = b.rig.say("off");
+  check(isGoodEnd(text, "off") && !b.chip.isOn, "off goes only to 0x3D", text);
+}
 void test_addr_works_with_the_next_init() {
   Bench b;
-  const std::string start = b.settings();
   b.type({"fill", "addr 0x3d"});
-  check(isGoodEnd(b.rig.say("off"), "off") && b.settings() == start, "off goes to the panel in use");
+  check(isGoodEnd(b.rig.say("off"), "off") && !b.chip.isOn && has(b.rig.say("addr"), "selected: 0x3d\n  used: 0x3c"), "off goes to the panel in use");
   const std::string none = b.rig.say("init");
   check(has(none, "[E] init: "), "nobody has the address 0x3D", none);
   b.chip.address = 0x3D;
   check(isGoodEnd(b.rig.say("init"), "init") && has(b.rig.say("addr"), "used: 0x3d"), "init at 0x3D");
+  b.rig.say("addr 0x3c");
+  const std::string here = b.rig.say("testpic flipx");
+  check(isGoodEnd(here, "testpic") && b.chip.isOn && has(b.rig.say("addr"), "used: 0x3d"), "a test picture stays at the address in use", here);
 }
 
 // ---------------------------------------------------------------- operations by hand
@@ -494,16 +771,23 @@ int main(int argc, char** argv) {
   UNITY_BEGIN();
   RUN_TEST(test_the_documents_are_true);
   RUN_TEST(test_off_works_in_every_state);
+  RUN_TEST(test_off_works_after_a_cut_command);
   RUN_TEST(test_off_works_after_a_lost_transfer);
   RUN_TEST(test_a_bright_picture_goes_out_by_itself);
+  RUN_TEST(test_a_picture_that_may_be_bright_goes_out);
   RUN_TEST(test_a_bright_picture_goes_out_without_rest);
+  RUN_TEST(test_no_job_wakes_the_panel_after_a_stop);
+  RUN_TEST(test_wake_is_a_real_sleep);
   RUN_TEST(test_every_shape_is_the_same_with_a_page_buffer);
   RUN_TEST(test_each_change_of_the_test_picture);
   RUN_TEST(test_ok_comes_after_the_panel_has_the_picture);
   RUN_TEST(test_a_refused_drawing_changes_nothing);
+  RUN_TEST(test_a_short_bitmap_changes_nothing);
+  RUN_TEST(test_who_must_draw_again);
+  RUN_TEST(test_flush_shows_what_it_has_sent);
+  RUN_TEST(test_profile_shows_each_value_of_the_board);
   RUN_TEST(test_words_of_the_settings);
   RUN_TEST(test_cfg_shows_what_the_chip_has);
-  RUN_TEST(test_profile_shows_each_value_of_the_board);
   RUN_TEST(test_a_lost_setting_is_unknown_until_recover);
   RUN_TEST(test_selftest_puts_everything_back);
   RUN_TEST(test_a_stop_at_any_time_puts_everything_back);
@@ -512,8 +796,14 @@ int main(int argc, char** argv) {
   RUN_TEST(test_a_lost_transfer_in_selftest_is_told_and_all_is_put_back);
   RUN_TEST(test_selftest_says_when_it_cannot_put_the_settings_back);
   RUN_TEST(test_selftest_wants_a_known_panel);
+  RUN_TEST(test_selftest_needs_the_whole_picture);
+  RUN_TEST(test_zoom_shows_the_upper_half_of_the_rows);
+  RUN_TEST(test_the_console_works_with_other_sizes);
   RUN_TEST(test_the_console_works_without_a_panel);
   RUN_TEST(test_a_stuck_bus_is_told_at_the_start);
+  RUN_TEST(test_a_panel_at_the_other_address_does_not_stay_on);
+  RUN_TEST(test_off_goes_to_both_panels);
+  RUN_TEST(test_off_leaves_the_empty_address_alone);
   RUN_TEST(test_addr_works_with_the_next_init);
   RUN_TEST(test_operations_by_hand);
   RUN_TEST(test_the_console_always_listens);

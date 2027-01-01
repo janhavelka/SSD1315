@@ -1,4 +1,4 @@
-// The bus of the PC tests with one model of the panel.
+// The bus of the PC tests with a model of the panel, or two.
 #pragma once
 
 #include <functional>
@@ -24,24 +24,27 @@ class ModelBus final : public testkit::I2cBus {
     if (beforeTransfer) beforeTransfer(transfers);
     const bool fails = transfers++ - failFrom < failures;
     if (fails && !chipHears) return result(testkit::I2cCause::Timeout);
-    if (isDead || address != chip_.address) return result(testkit::I2cCause::Error);
-    chip_.nowMs = now_();
-    chip_.write(tx, txSize);
+    FakePanel* const panel = address == chip_.address ? &chip_ : second && address == second->address ? second : nullptr;
+    if (isDead || !panel) return result(testkit::I2cCause::Error);
+    panel->nowMs = now_();
+    panel->write(tx, txSize);
     if (afterTransfer) afterTransfer();
     return result(fails ? testkit::I2cCause::Timeout : testkit::I2cCause::Ok);
   }
   testkit::I2cResult probe(uint8_t address, uint32_t) override {
-    return result(isDead ? testkit::I2cCause::Timeout : address == chip_.address ? testkit::I2cCause::Ok : testkit::I2cCause::Nack);
+    if (beforeProbe) beforeProbe();
+    return result(isDead ? testkit::I2cCause::Timeout : address == chip_.address || (second && address == second->address) ? testkit::I2cCause::Ok : testkit::I2cCause::Nack);
   }
   testkit::I2cReset reset(bool) override { return {lines, 0}; }
 
+  FakePanel* second = nullptr;
   uint32_t transfers = 0;
   uint32_t failFrom = 0, failures = 0;  // these transfers end with a timeout
   bool chipHears = false;               // but the panel has taken them
   bool isDead = false;
   testkit::I2cLines lines = testkit::I2cLines::Free;
   std::function<void(uint32_t)> beforeTransfer;
-  std::function<void()> afterTransfer;
+  std::function<void()> afterTransfer, beforeProbe;
 
  private:
   static testkit::I2cResult result(testkit::I2cCause cause) {

@@ -24,14 +24,14 @@
   cancel                           - [cached] Stop the running job
   color <on|off>                   - [cached] Colour of the text for people
 [chip]
-  off                              - [setting] Empty picture and the settings of the start, works in every state
+  off                              - [setting] Panel and charge pump off, works in every state, then init
   init                             - [setting] Start the driver at the address of addr, empty picture
   init <pages:1..8>                - [setting] The same with so many pages in RAM, each command then draws a new picture
   cfg                              - [cached] Settings and picture that the driver has sent
   profile                          - [cached] Size, electrical settings and limits, see BoardConfig.h
   health                           - [cached] Counters and last errors of the driver
   recover                          - [setting] Send the settings and the picture again, zoom, fade, scroll and allon end
-  shutdown                         - [setting] Panel and charge pump off, then init
+  shutdown                         - [setting] Panel and charge pump off by the driver, then init
   invalidate                       - [setting] Tell the driver that the panel lost its settings, then recover
   cmd <data:hex 1..32> confirm     - [load] Raw command bytes, then recover
 [picture]
@@ -39,7 +39,7 @@
   fill                             - [setting] All pixels on, off after 10 s
   pattern <checker|columns|rows> <size:1..64> - [setting] Every second field, column or row
   testpic                          - [setting] Frame, TOP LEFT, disc below on the right, line below on the left
-  testpic <flipx|flipy|invert|dim|zoom|blink|wake|left|up|both|move|parts> - [setting] After off, with one change
+  testpic <flipx|flipy|invert|dim|zoom|blink|wake|left|up|both|move|parts> - [setting] As after init, with one change
   text <text:text 60>              - [setting] Only this text, 21 characters in a line
   textat <x:-128..255> <y:-64..127> <text:text 60> - [setting] Text into the picture
   textw <text:text 60>             - [cached] Width of a text
@@ -63,7 +63,7 @@
   contrast <1..255>                - [setting] Brightness
   invert <on|off>                  - [setting] Swap on and off, a dark picture is then off after 10 s
   allon <on|off>                   - [setting] All pixels on without a change of the picture, off after 10 s
-  flipx <on|off>                   - [setting] Mirror left and right, sends the picture again
+  flipx <on|off>                   - [setting] Mirror left and right, sends the picture. With a page buffer draw it
   flipy <on|off>                   - [setting] Turn up and down
   zoom <on|off>                    - [setting] Upper half at double height
   fade off                         - [setting] No fading
@@ -72,7 +72,7 @@
   scrollh <left|right> <from:0..7> <to:0..7> <speed:0..7> - [setting] Pages move, speed 0..7: 6 32 64 128 3 4 5 2 frames
   scrollv <left|right> <from:0..7> <to:0..7> <speed:0..7> <rows:0..63> - [setting] Also up by rows
   scroll <left|right|up> <from:0..7> <to:0..7> <speed:0..7> <rows:0..63> <x:0..127> <x2:0..127> - [setting] Any scroll
-  scroll stop                      - [setting] Stop, and send the picture again
+  scroll stop                      - [setting] Stop, and send the picture again. With a page buffer draw it again
   scrollarea <top:0..63> <rows:1..64> - [setting] Fixed rows, and rows that go up
   move <left|right> <from:0..7> <to:0..7> <x:0..127> <x2:0..127> - [setting] The picture moves by one column, once
 [bus]
@@ -221,7 +221,7 @@ Usage: text <text:text 60>
 > bitmap 60 28 8 8 3c42a58199663c18
 [I] bitmap: OK (0), detail=0, effect=changed, verified=no
 > bitmap 60 28 8 8 3c42
-[E] bitmap: BUFFER_TOO_SMALL (21), detail=0, effect=none, bitmap buffer too small
+[E] bitmap: BUFFER_TOO_SMALL (21), detail=8, effect=none, Each row needs (w + 7) / 8 bytes
 > pattern checker 8
 [I] pattern: OK (0), detail=0, effect=changed, verified=no
 > flush
@@ -364,7 +364,11 @@ Usage: text <text:text 60>
   used: 0x3c
 [I] addr: OK (0), detail=0, effect=none
 > init
-[E] init: I2C_BUS_ERROR (14), detail=-1, effect=unknown, verified=no, BUS_ERROR
+[I] dark
+  addr: 0x3c
+  why: left
+  result: OK
+[E] init: I2C_BUS_ERROR (14), detail=-1, effect=changed, verified=no, BUS_ERROR
 > status
   state: UNINIT
   panel: unknown
@@ -387,7 +391,7 @@ Usage: text <text:text 60>
 > busrecover confirm
 [I] busrecover: OK (0), detail=0, effect=changed, verified=no
 > cmd e3
-[W] would change: the panel gets the bytes without a check. What it shows then stays until off
+[W] would change: the panel gets the bytes without a check. What it shows then stays until off, the 10 s of a bright picture do not count for it
 [W] type: cmd e3 confirm
 [E] cmd: CONFIRM_MISSING (-), detail=0, effect=none, nothing was sent
 > cmd e3 confirm
@@ -401,15 +405,25 @@ Usage: text <text:text 60>
   job: none
 [I] status: OK (0), detail=0, effect=none
 > pixel 3 4 on
-[E] pixel: CONTROL_STATE_UNKNOWN (9), detail=0, effect=none, panel state unknown; resync required
+[E] pixel: CONTROL_STATE_UNKNOWN (9), detail=0, effect=none, Use recover or init first
 > recover
 [I] recover: accepted, limit_ms=5000, cancel stops it
 [I] recover: OK (0), detail=0, effect=changed, verified=no
 > invalidate
 [I] invalidate: OK (0), detail=0, effect=none
 > off
-[I] off: accepted, limit_ms=5000, cancel stops it
 [I] off: OK (0), detail=0, effect=changed, verified=no
+> status
+  state: UNINIT
+  panel: off
+  settings of the panel: unknown
+  picture sent: no
+  bright: no
+  job: none
+[I] status: OK (0), detail=0, effect=none
+> init
+[I] init: accepted, limit_ms=5000, cancel stops it
+[I] init: OK (0), detail=0, effect=changed, verified=no
 > own
   attached: yes
   initialized: yes
@@ -686,6 +700,8 @@ Usage: text <text:text 60>
 [I] testpic: OK (0), detail=0, effect=changed, verified=no
 > buffer 7
 [E] buffer: INVALID_CONFIG (1), detail=0, effect=none, This page is not in RAM
+> flipx on
+[I] flipx: OK (0), detail=0, effect=changed, verified=no, draw_again=yes
 > flush all
 [E] flush all: UNSUPPORTED (17), detail=0, effect=none, Only with the whole picture in RAM, use init
 > init
@@ -741,7 +757,6 @@ Usage: text <text:text 60>
 > display on
 [E] display: NOT_INITIALIZED (4), detail=0, effect=none, not initialized
 > off
-[I] off: accepted, limit_ms=5000, cancel stops it
 [I] off: OK (0), detail=0, effect=changed, verified=no
 > cancel
 [I] cancel: OK (0), detail=0, effect=none, stopped=none

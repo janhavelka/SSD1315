@@ -35,6 +35,11 @@ console. `examples/README.md` says how to use it.
 - The bus is the shared part `examples/common/testkit/testkit_i2c_port.h` on
   `driver/i2c_master.h`: SDA GPIO 8, SCL GPIO 9, 380 kHz. At 400 kHz the ESP32 holds SCL
   low for less than the 1300 ns of Fast mode. It has no lock, one task owns the bus.
+- The console gives each transfer a limit of 50 ms. That is the limit for the framework,
+  not the longest time of a transfer: the driver of the ESP32 waits for each full FIFO of
+  32 bytes, for the end and for its own bus clear. One transfer of a page (129 bytes) can
+  take up to 403 ms on a bad bus. This is calculated by `i2cLongestMs()` in
+  `testkit_i2c.h` for a tick of 1 ms, and not measured.
 - The console port comes from the `sdkconfig.defaults` files: USB Serial/JTAG on the
   ESP32-S3, USB CDC on the ESP32-S2 with a receive buffer of 256 bytes. They also set
   the tick to 1 ms, because the console lets other tasks run after each transfer.

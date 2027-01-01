@@ -50,8 +50,11 @@ each panel, and change:
 | `probe` | `0x3c`, or `0x3d` with firmware that was built for it, see `examples/README.md` |
 | `supply_mv`, `wiring` | What you measured and connected, also pull-ups, `RES#` and IREF |
 | `other_devices` | Every other device on the bus as `{"addr": "0x50", "name": "EEPROM", "general_call_ok": true}` |
-| `allowed_classes` | Leave `bus` out if a device must not see extra clocks. Without `load` the raw bytes of `cmd` are left out |
+| `allowed_classes` | Without `load` the raw bytes of `cmd` are left out, without `bus` the command `busrecover` |
 | `operator` | Your initials |
+
+Each start of the firmware frees the bus with nine clocks and a Stop, also if `bus` is not
+allowed. Do not connect a device that must not see them.
 
 ## 4. The runs
 
@@ -71,16 +74,22 @@ up to 7 days. It sends changing pictures and settings that a restart of the driv
 lose. `--help` lists all options.
 
 The plan `picture` shows a picture, asks "What does the panel show?" and lists the
-possible answers in another order each time. Look at the panel, type the number, and say
-`nothing` after the panel is dark again. Without an answer in 5 minutes the run ends. The
-test picture is a frame with TOP LEFT in it, a disc below on the right and a line below on
-the left, so each mirrored or cut picture looks different.
+possible answers in another order each time. Look at the panel and type the words of the
+answer, for example `upside down`. Then the panel goes off, and the same question wants
+`nothing`. Without an answer in 5 minutes the run ends. The test picture is a frame with
+TOP LEFT in it, a disc below on the right and a line below on the left, so each mirrored
+or cut picture looks different.
+
+Look at once when a question says so: the console itself ends a bright picture after 10 s.
+Type `too late` if you did not see it. This is no fault of the panel, the run is then
+INCONCLUSIVE, and the other pictures still come.
 
 A run begins with an empty picture and the settings of `BoardConfig.h`, whatever was typed
-before, so a panel that was off is on. After every end, also after a failure, Ctrl+C or a
-lost port, the runner sends `off` as soon as it can (empty picture, settings of the start)
-and compares all settings with the start. If a run was killed, `--restore-from <FOLDER>`
-does this. The console itself ends a bright picture after 10 s.
+before, so a panel that was off is on. After each case, also after a failure, Ctrl+C or a
+lost port, the runner of the plan `normal` sends `init` as soon as it can (if it does not
+understand something, `off` before it) and compares all settings with the start. If a run
+was killed, `--restore-from <FOLDER>` does this. The plan `picture` switches the panel off
+with `off` after each picture, and `init` brings it back.
 
 ## 5. The verdict
 
@@ -88,8 +97,8 @@ does this. The console itself ends a bright picture after 10 s.
 | --- | --- | --- |
 | PASS | 0 | Everything that the options allow ran and was good, and the settings are as before |
 | FAIL | 1 | Board, panel or library did something wrong |
-| BLOCKED | 2 | Nothing was tested, for example wrong firmware or a wrong bench file |
-| INCONCLUSIVE | 3 | Nobody can tell, for example after Ctrl+C, a lost port or a question without an answer |
+| BLOCKED | 2 | Nothing was tested, for example wrong firmware, a wrong bench file, or the plan `picture` without `--full` |
+| INCONCLUSIVE | 3 | Nobody can tell, for example after Ctrl+C, a lost port, a question without an answer or `too late` |
 
 `hil_logs/<run_id>/` has `result.json` with every step and with `not_tested`, and
 `raw.log` with every byte. Only the `result.json` of the newest full run for each target
@@ -98,10 +107,12 @@ checks the stored files.
 
 No run says anything about the RAM of the panel, a supply that was away for a moment, the
 controller on the module, voltages or the timing on the wires. `probe` and `scan` only see
-that a device answers.
+that a device answers. Nobody compares the electrical settings that `profile` shows with the
+module, and the run does not know whether the first start of the firmware was good.
 
 CI runs both plans against the console with a model of the panel, and again with one fault
-each that must not pass: `python tools/test_ssd1315_plan.py`. This is no hardware evidence.
+each that must not pass: `python tools/test_ssd1315_plan.py`. The plan `picture` gets typed
+answers there: right ones, one wrong one, `too late` and none. This is no hardware evidence.
 
 ## 6. What the data sheet leaves open
 
@@ -153,7 +164,7 @@ Only if it is safe for board and panel. The runner cannot do these.
 
 | Fault | What must happen |
 | --- | --- |
-| No panel | The start and `init` say `I2C_BUS_ERROR`, `probe` says `I2C_NACK_ADDR`, and the console still works |
+| No panel | The start, `init` and `probe` say `I2C_BUS_ERROR`, `probe 0x3c` says `I2C_NACK_ADDR`, and the console still works |
 | The panel was away for a moment | Nothing sees it if no transfer ran meanwhile, and the panel stays dark. `recover` brings settings and picture back |
 | SDA held low | Commands end with an error after the limit of the transfer, `busrecover confirm` and `recover` work after the line is free |
 | `RES#` pulsed | The panel is dark, `cfg` still shows the old settings. `recover` brings the picture back |
@@ -164,7 +175,7 @@ An OLED that shows the same picture for a long time keeps a shadow of it. Use th
 commands before you look for a fault in the driver:
 
 ```text
-off
+init
 display off
 display on
 pattern checker 8
@@ -173,7 +184,7 @@ off
 
 - A shadow with `display off` is in the panel, not in its RAM.
 - Old content that is gone with `display off` and comes back with `display on` is in the RAM.
-  Switch the supply off and on, then try `off` again.
+  Switch the supply off and on, then try `init` again.
 - If another panel is clean with the same firmware, the first panel is the cause. If it
   shows the same old pixels, compare wiring, electrical settings and a trace of the bus.
 

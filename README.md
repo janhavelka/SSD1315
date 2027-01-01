@@ -534,7 +534,8 @@ separate columns on a page also transfer the bytes between them.
 Changing `setFlipX()` sends the remap command and marks the framebuffer dirty;
 it does not start a transfer. Explicitly flush the full buffer, or restart and
 flush every page window, to display the mirrored image and permit wake. The
-command `flipx` of the example console sends the buffer again.
+command `flipx` of the example console sends the buffer again, or asks for a new
+drawing if it has a page buffer.
 
 ## Hardware Scrolling
 
@@ -956,8 +957,10 @@ if (recoveryDue && !admitted &&
 
 `examples/README.md` says how to start them. The console is a
 diagnostic tool, not a template for a shared bus: it owns the bus and waits inside
-of its commands. Production firmware binds the driver to its own bus owner and uses
-the cooperative operations.
+of its commands. Its limit of 50 ms for a transfer is what the framework gets. One
+transfer of a page can take longer on a bad bus, up to 403 ms by the formula in
+`examples/common/testkit/testkit_i2c.h`. Production firmware binds the driver to its own
+bus owner and uses the cooperative operations.
 
 ### Console commands
 
@@ -975,14 +978,14 @@ requests with a checksum. The native test compares this list with the console.
   cancel                           - [cached] Stop the running job
   color <on|off>                   - [cached] Colour of the text for people
 [chip]
-  off                              - [setting] Empty picture and the settings of the start, works in every state
+  off                              - [setting] Panel and charge pump off, works in every state, then init
   init                             - [setting] Start the driver at the address of addr, empty picture
   init <pages:1..8>                - [setting] The same with so many pages in RAM, each command then draws a new picture
   cfg                              - [cached] Settings and picture that the driver has sent
   profile                          - [cached] Size, electrical settings and limits, see BoardConfig.h
   health                           - [cached] Counters and last errors of the driver
   recover                          - [setting] Send the settings and the picture again, zoom, fade, scroll and allon end
-  shutdown                         - [setting] Panel and charge pump off, then init
+  shutdown                         - [setting] Panel and charge pump off by the driver, then init
   invalidate                       - [setting] Tell the driver that the panel lost its settings, then recover
   cmd <data:hex 1..32> confirm     - [load] Raw command bytes, then recover
 [picture]
@@ -990,7 +993,7 @@ requests with a checksum. The native test compares this list with the console.
   fill                             - [setting] All pixels on, off after 10 s
   pattern <checker|columns|rows> <size:1..64> - [setting] Every second field, column or row
   testpic                          - [setting] Frame, TOP LEFT, disc below on the right, line below on the left
-  testpic <flipx|flipy|invert|dim|zoom|blink|wake|left|up|both|move|parts> - [setting] After off, with one change
+  testpic <flipx|flipy|invert|dim|zoom|blink|wake|left|up|both|move|parts> - [setting] As after init, with one change
   text <text:text 60>              - [setting] Only this text, 21 characters in a line
   textat <x:-128..255> <y:-64..127> <text:text 60> - [setting] Text into the picture
   textw <text:text 60>             - [cached] Width of a text
@@ -1014,7 +1017,7 @@ requests with a checksum. The native test compares this list with the console.
   contrast <1..255>                - [setting] Brightness
   invert <on|off>                  - [setting] Swap on and off, a dark picture is then off after 10 s
   allon <on|off>                   - [setting] All pixels on without a change of the picture, off after 10 s
-  flipx <on|off>                   - [setting] Mirror left and right, sends the picture again
+  flipx <on|off>                   - [setting] Mirror left and right, sends the picture. With a page buffer draw it
   flipy <on|off>                   - [setting] Turn up and down
   zoom <on|off>                    - [setting] Upper half at double height
   fade off                         - [setting] No fading
@@ -1023,7 +1026,7 @@ requests with a checksum. The native test compares this list with the console.
   scrollh <left|right> <from:0..7> <to:0..7> <speed:0..7> - [setting] Pages move, speed 0..7: 6 32 64 128 3 4 5 2 frames
   scrollv <left|right> <from:0..7> <to:0..7> <speed:0..7> <rows:0..63> - [setting] Also up by rows
   scroll <left|right|up> <from:0..7> <to:0..7> <speed:0..7> <rows:0..63> <x:0..127> <x2:0..127> - [setting] Any scroll
-  scroll stop                      - [setting] Stop, and send the picture again
+  scroll stop                      - [setting] Stop, and send the picture again. With a page buffer draw it again
   scrollarea <top:0..63> <rows:1..64> - [setting] Fixed rows, and rows that go up
   move <left|right> <from:0..7> <to:0..7> <x:0..127> <x2:0..127> - [setting] The picture moves by one column, once
 [bus]

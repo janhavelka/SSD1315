@@ -52,16 +52,24 @@ that runs. The list is also in the [README](../README.md#console-commands).
   driver has sent, and `unknown` after a transfer that was lost. Only a person can see
   what the panel shows, so the end of a command says `verified=no`.
 - OK comes after the panel has the whole picture. Each drawing command sends its picture.
-- `off` always works: empty picture and the settings of the start. It ends a command that runs.
+- `off` always works, also without the driver or after a lost transfer. It ends a command
+  that runs and switches the panel and its charge pump off, at each address where this
+  console has switched a panel on. After it only `init` brings a picture back.
 - A picture with more than half of the pixels on goes out after 10 s, because an OLED
   ages: `fill`, `allon on`, or `invert on` with a dark picture. The console then does the
-  same as `off` and says `dark`. `status` shows the time that is left.
+  same as `off` and says `dark` with the address and the result. `status` shows the time
+  that is left. The 10 s do not count for what the raw bytes of `cmd` show: that stays
+  until `off`.
+- `addr 0x3d` selects the other address for the next `init` or `own attach`. A panel that
+  is on at the old address goes dark before that, and the console says `dark`.
 - After `cmd`, `invalidate` or a lost transfer the settings are unknown, and the driver
-  refuses most calls until `recover`, `init` or `off`.
+  refuses most calls until `recover` or `init`.
 - `init 1` starts with a page buffer of one page. Each command then draws a new picture,
-  and nothing of the old one stays.
+  and nothing of the old one stays. Where the picture must go out again, as after `flipx`
+  and `scroll stop`, the answer says `draw_again=yes`.
 - `selftest` tries all kinds of calls and sends the old settings and the old picture
-  again. It says `restored=no`, because nobody can read them back.
+  again. It says `restored=no`, because nobody can read them back. It needs the whole
+  picture in RAM, so after `init 1` it asks for `init`.
 - `BUSY` means that another command runs. `DRIVER_BUSY` is the `BUSY` of the driver.
 - `probe` sees that a device answers. The SSD1315 has no identity register.
 

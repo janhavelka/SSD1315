@@ -48,7 +48,12 @@ later removed. Use [README.md](README.md) for current contracts and
   driver codes `BUSY` and `CANCELLED` are shown as `DRIVER_BUSY` and
   `DRIVER_CANCELLED`, because the short words belong to the command that runs.
 - The console puts a picture with more than half of the pixels on out after 10 s,
-  because an OLED ages. It starts also without a panel and says so.
+  because an OLED ages, and then needs `init`. `off` does the same at any time: panel and
+  charge pump off, at each address where the console has switched a panel on. A panel at
+  the other address goes dark before `init` or `own attach` leaves it. All this is told
+  with the event `dark`. The console starts also without a panel and says so.
+- With a page buffer `flipx` and `scroll stop` answer `draw_again=yes`, and `selftest`
+  asks for `init`, because this console has no whole picture that it could send again.
 - These console words do something else than before:
 
   | Command | Before | Now |
@@ -58,7 +63,7 @@ later removed. Use [README.md](README.md) for current contracts and
   | `text <text>` | One line in the middle | From the top, a new line after 21 characters. `textat` writes into the picture |
   | `buffer <n>` | First bytes of the buffer | One page |
   | `char` | Took a character or its code | Takes the code |
-  | `bitmap` | A built-in 8x8 picture | Width, height and data |
+  | `bitmap` | A built-in 8x8 picture | Width, height and data. Too few bytes change nothing |
   | `pattern` | `checker`, `vstripes`, `hstripes` | `checker`, `columns`, `rows` |
   | `fade fade` | Fade out | `fade out` |
   | `scrollv` | `<offset> [speed]` | `<speed> <rows>` |
