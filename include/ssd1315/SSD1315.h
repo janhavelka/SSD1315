@@ -106,7 +106,9 @@ enum class EffectState : uint8_t {
 struct OperationOptions {
   uint32_t requestId = 0; ///< Nonzero caller identity; adjacent requests must differ.
   bool useDeadline = false; ///< true when deadlineMs bounds transport-attempt phases.
-  uint32_t deadlineMs = 0; ///< Absolute monotonic deadline no more than INT32_MAX ms ahead.
+  /// Absolute monotonic deadline. The first poll makes a time limit of it: at most
+  /// INT32_MAX ms ahead of that poll, a deadline that is not ahead sends nothing.
+  uint32_t deadlineMs = 0;
 };
 
 /** @brief Stable, allocation-free operation progress snapshot. */
@@ -207,6 +209,40 @@ const char* toString(PanelPowerState state);
  * }
  * @endcode
  *
+ * Calls that write to the panel. Registers and GDDRAM are volatile: no wear, no
+ * write limit and no permanent function. Only the pixels age while they are lit.
+ * A failed write has an unknown effect, see controlStateDirty(). Every other
+ * public call writes nothing.
+ *
+ * | Call | Writes | Undo |
+ * | --- | --- | --- |
+ * | begin() | Display off and all settings of Config. With a full buffer and Config::clearOnBegin also an empty picture and display on | begin() with other settings, startShutdown() |
+ * | recover() | Display off, all settings, the whole framebuffer, display on | Not needed, it restores |
+ * | probe() | NOP | Not needed |
+ * | pollOperation(), tick() | The next writes of the running operation or flush, listed at its start call | See the start call |
+ * | pollFlush(), waitFlush() | The next writes of the running flush | See requestFlush() |
+ * | startInitialize() | Later: display off and all settings | begin() with other settings |
+ * | startResync() | Later: as recover() | As recover() |
+ * | startFlush(), requestFlush(), requestFlushRect() | Later: the changed columns of each changed page | Flush the old picture |
+ * | nextPage() | Later: the columns of the RAM window, if no flush of it has run | Flush the old picture |
+ * | startSleep(), startWake() | Later: display off, display on | The other one |
+ * | startShutdown() | Later: display off and charge pump off | begin() |
+ * | startHorizontalScrollOperation(), startVerticalScrollOperation() | Later: scroll stop, the whole framebuffer if the chip needs it, scroll setup and start | stopScroll() and a full flush |
+ * | startHorizontalScroll(), startVerticalScroll() | The same at once | stopScroll() and a full flush |
+ * | stopScroll() | Scroll stop. The chip may have changed its GDDRAM | Start the scroll again |
+ * | setVerticalScrollArea() | Rows that do not scroll and rows that scroll | setVerticalScrollArea() with the old rows |
+ * | setSleep() | Display off or on | The other one |
+ * | setContrast(), setBrightness() | Contrast | The same call with the old value |
+ * | setInvert(), setFlipY(), setAllPixelsOn(), setZoom() | The setting | The same call with the old value |
+ * | setFlipX() | The segment remap. Only GDDRAM written later is mirrored | setFlipX() with the old value and a full flush |
+ * | setFadeMode() | Fade out or blinking | setFadeMode() with FadeMode::OFF |
+ * | sendCommand(), sendCommand2(), sendCommand3(), sendCommandList() | The given bytes, without checks | recover(), or a new page-buffer start |
+ *
+ * Times. A limit counts from the first poll of its operation or flush. The last
+ * poll may come up to 49.6 days (2^32 ms less one minute) after the first one. A
+ * clock that goes back by up to one minute counts as a clock that stands still.
+ * A direct call takes at most its number of callbacks times Config::i2cTimeoutMs.
+ *
  * @warning Instances are not internally thread-safe. Externally serialize all
  *          access, including framebuffer mutation and operation polling.
  * @warning Public APIs are task-context APIs and are not ISR-safe.
@@ -296,6 +332,8 @@ class SSD1315 {
    * @brief Start a cooperative dirty-framebuffer flush with confirmed power.
    * @param options Nonzero request identity and optional absolute deadline.
    * @return Ok on admission; performs no I2C.
+   * @note An empty flush completes on poll with zero transfers. Consume its
+   *       result before calling nextPage().
    * @note With one transaction per poll, each dirty page/window uses two
    *       address callbacks plus ceil(dirtyColumns/P) data callbacks, where
    *       P=min(poll byteBudget, maxWriteBytes-1). With multi-transaction polls,
@@ -454,6 +492,9 @@ class SSD1315 {
 
   /**
    * @brief Mark cached panel controls/power unknown after external reset/work.
+   * @note Call it after every pulse on RES#, after a loss of the panel supply
+   *       and after another program wrote to this panel. The driver cannot see
+   *       any of them over I2C: later writes would succeed on a dark panel.
    * @note Memory-only and zero-I2C. An active operation is cancelled and its
    *       consume-once terminal result remains available. An active legacy
    *       flush terminates with CANCELLED in getFlushStatus()/lastError(),
@@ -1230,8 +1271,8 @@ class SSD1315 {
    * @note In full-buffer mode, this clears and marks the complete buffer dirty
    *       without entering page iteration.
    * @return Ok after reset, NOT_INITIALIZED when detached, BUSY while an
-   *         operation/result/flush is active, or STATE_ERROR while failed dirty
-   *         page data requires retry. Performs no I2C.
+   *         operation/result/flush is active, or STATE_ERROR while a failed
+   *         or cancelled flush still has dirty data to retry. Performs no I2C.
    */
   Status firstPage();
 
@@ -1267,6 +1308,7 @@ class SSD1315 {
    *       This is safe; just call tick() and try again.
    * @note Active cooperative work or an unconsumed terminal result also returns
    *       true without advancing. Consume the result before changing windows.
+   * @note Empty flush requests leave a completed window ready to advance.
    * @note If the current window was mutated during its transfer, retained dirty
    *       data is flushed again before this method advances the window.
    * @note If a flush error occurred, returns false and sets lastError().
@@ -1336,6 +1378,7 @@ class SSD1315 {
    *       synchronized with newer framebuffer content.
    * @note Active scrolling preserves pending dirty data. Stop scrolling
    *       before writing GDDRAM. A clean buffer requires no transfer.
+   * @note With a clean buffer, this leaves the window result for nextPage().
    * @note Transfers run whenever DISPLAY_OFF is command-confirmed as well as
    *       when the panel is on, so the initialize-off, flush, then wake
    *       sequence works on this legacy path too. Only the non-I2C display-on
@@ -1355,7 +1398,8 @@ class SSD1315 {
    * @return After admission and initialization checks, Ok for an empty or
    *         fully off-panel rectangle. Otherwise returns requestFlush() status.
    *
-   * @note Coordinates are clipped to display bounds.
+   * @note Coordinates are clipped to display bounds. An empty or off-panel
+   *       rectangle leaves the window result for nextPage().
    * @note Region is expanded to page boundaries vertically.
    * @note Existing dirty pages and columns remain eligible for the same job.
    * @note If a flush fails, dirty flags for affected pages are preserved
@@ -1647,9 +1691,10 @@ class SSD1315 {
   /**
    * @brief Force-clear all dirty flags.
    *
-   * @note This is a direct-buffer ownership escape hatch. It can discard
-   *       pending retry state after failed or partial flushes. Prefer
-   *       clearDirtyIfIdle() for normal application code.
+   * @note This discards retry data and preserves error diagnostics. Old errors
+   *       do not block later edits. Prefer clearDirtyIfIdle() for normal use.
+   * @note An active flush continues. In full-buffer mode, a later failure
+   *       marks the whole frame dirty again if the baseline is missing.
    * @note Dropping pending dirty data also ends page iteration. Restart
    *       firstPage() and write every window to establish a complete baseline.
    */
@@ -1659,9 +1704,8 @@ class SSD1315 {
    * @brief Clear dirty flags only when no flush/retry state would be lost.
    *
    * @return OK if dirty tracking was cleared, BUSY while a flush/cooperative
-   *         operation is active or its result is unconsumed, or STATE_ERROR if
-   *         a failed flush left dirty retry state that must be retried or
-   *         force-cleared explicitly.
+   *         operation is active or its result is unconsumed, or STATE_ERROR
+   *         while a failed or cancelled flush still has dirty data to retry.
    * @note Discarding pending dirty data ends page iteration as in clearDirty().
    */
   Status clearDirtyIfIdle();
@@ -1744,8 +1788,10 @@ class SSD1315 {
                          uint16_t byteBudget);
   Status _pollFlushInternal(uint32_t nowMs, uint8_t maxInstructions,
                             uint16_t byteBudget);
+  Status _flushRefusal(bool dirty) const;
   Status _requestFlushInternal();
   Status _consumeTerminalFlush();
+  void _recordFlushError(const Status& st);
   Status _failFlush(const Status& st);
   bool _pageIterationOwnsFlushResult() const;
   Status _pageIterationFlushResult() const;
@@ -1761,7 +1807,6 @@ class SSD1315 {
   bool _operationActive() const {
     return _operation.state == OperationState::ACTIVE;
   }
-  static bool _deadlineReached(uint32_t nowMs, uint32_t deadlineMs);
   static EffectState _effectForFailure(const Status& status,
                                        bool hasConfirmedPrefix);
   static Status _mapTransportResult(const TransportResult& result);
@@ -1800,6 +1845,7 @@ class SSD1315 {
   uint32_t _flushStartMs = 0;
   bool     _flushStarted = false;  // True once _flushStartMs is valid
   bool     _flushAccounted = false; // True once terminal state updated health
+  bool     _flushRetryPending = false; // Failed or cancelled data still retained
   Status _lastError{};
   uint32_t _flushBytesCompleted = 0;
   uint16_t _flushDataChunkCount = 0;
@@ -1811,6 +1857,9 @@ class SSD1315 {
   bool _operationResultReady = false;
   uint32_t _lastOperationRequestId = 0;
   uint8_t _initStep = 0;
+  bool _operationPolled = false;     ///< True once the two times below are valid.
+  uint32_t _operationStartMs = 0;    ///< Time of the first poll.
+  uint32_t _operationLimitMs = 0;    ///< From the first poll to the deadline.
   uint32_t _operationDelayStartMs = 0;
   bool _operationDelayStarted = false;
   bool _operationScrollLeft = false;

@@ -7,6 +7,9 @@ SSD1315 OLED display driver for ESP32-S2 and ESP32-S3. The framework-neutral
 core works with Arduino/PlatformIO and ESP-IDF through an application-owned
 I2C write callback.
 
+This library is for the I2C interface. The SPI and parallel interfaces of the
+chip are not supported.
+
 The only supported controller profile is SSD1315. It sends the SSD1315-specific
 `SET_IREF` command. An ACK from `probe()` cannot identify the controller or
 establish SSD1306 compatibility.
@@ -148,13 +151,14 @@ void loop() {
 | `i2cUser` | void* | nullptr | User context for callback |
 | `maxWriteBytes` | uint16_t | 65 | Total callback write capacity, including the control byte (`4..129`) |
 | `nowMs` | function | `nullptr` | Monotonic millisecond clock for blocking waits and health timestamps; required by blocking lifecycle waits for the display-on guard when `displayOnDelayMs > 0`. Cooperative progress uses the timestamp supplied to `pollOperation()` |
+| `clockStepMs` | uint32_t | 1 | Step of the millisecond clock, `1..100` ms. Use 10 for a FreeRTOS tick count with 100 Hz. Every wait for the panel is rounded up to whole steps and gets one step more |
 | `cooperativeYield` | function | `nullptr` | Optional yield hook for bounded wait helpers |
 | `timeUser` | void* | `nullptr` | User context for `nowMs` / `cooperativeYield` |
 | `pageBufferPages` | uint8_t | 8 | Pages in RAM buffer (1 to height/8) |
 | `byteBudgetPerTick` | uint16_t | 128 | Max data bytes for one `tick()` data instruction; must be greater than zero |
 | `i2cTimeoutMs` | uint32_t | 25 | Positive total transport-callback timeout in ms, including adapter-owned lock waiting; an operation or `waitFlush()` deadline may reduce it |
 | `flushTimeoutMs` | uint32_t | 1000 | Total flush timeout in ms, including time between polls; `0` disables this bound |
-| `displayOnDelayMs` | uint32_t | 100 | Post-`DISPLAY_ON` guard; values below 100 ms waive conservative tAF |
+| `displayOnDelayMs` | uint32_t | 100 | Post-`DISPLAY_ON` guard, plus one `clockStepMs`; values below 100 ms waive conservative tAF |
 | `clearOnBegin` | bool | true | With a full buffer, true selects resync and wake. Otherwise `begin()` initializes the panel off. |
 | `clearOnRecover` | bool | true | Deprecated compatibility storage; `recover()` always performs full resync and requires full-buffer mode |
 | `inactivitySleepMs` | uint32_t | 0 | Deprecated compatibility storage; core never admits sleep policy |
@@ -295,7 +299,7 @@ while (st.ok() && display.isPageIterating()) {
   const SSD1315::Status take = display.takeOperationResult(flushed);
   st = take.ok() ? flushed.status : take;
   if (!st.ok()) break;
-  if (!display.nextPage()) st = display.lastError(); // memory-only advance
+  (void)display.nextPage();          // memory-only advance, cannot fail after this success
 }
 
 if (st.ok()) {
@@ -324,6 +328,10 @@ setup APIs, then calls
 `pollOperation(nowMs, maxTransactions, byteBudget)`. Admission is zero-I2C.
 `OperationOptions` carries a nonzero request ID that differs from the preceding
 admitted ID, plus an optional absolute deadline at most `INT32_MAX` ms ahead.
+The first poll makes a time limit of this deadline. A deadline that is not ahead
+at the first poll ends the operation with `TIMEOUT` and no I2C. The last poll may
+come up to 49.6 days after the first one, and a clock that goes back by up to one
+minute counts as a clock that stands still.
 `OperationProgress` exposes phase, transport-outcome effect
 certainty, command-confirmed modeled power, bytes, chunks, and callback count.
 The deadline bounds transport attempts: after a confirmed `DISPLAY_ON`, the
@@ -644,6 +652,10 @@ if (display.controlStateDirty()) {
 }
 ```
 
+Call `invalidatePanelState()` after every pulse on `RES#`, after a loss of the
+panel supply and after another program wrote to this panel. The driver cannot
+see any of them over I2C: later writes would succeed on a dark panel.
+
 `invalidatePanelState()` performs no I2C. It cancels an active cooperative
 operation while retaining its consume-once result, or terminates an active
 legacy flush with `CANCELLED` in `getFlushStatus()`/`lastError()` without
@@ -688,6 +700,46 @@ and the complete-GDDRAM baseline. Direct wake is rejected until resync.
 are exposed as raw constants only; no high-level helper enforces the datasheet's
 two-frame delay requirement for consecutive content-scroll use.
 
+## Chip Functions
+
+The commands of appendix IV of the SSD1315 data sheet Rev 1.1 and the calls for
+them. The header table at the `SSD1315` class lists all calls that write.
+`tools/check_driver_tables.py` compares both tables with the code.
+
+| Command | Chip function | Calls |
+| --- | --- | --- |
+| 00h-1Fh, B0h-B7h | Pointers of the page addressing mode | No call: the windows 21h and 22h reach every byte. |
+| 20h | Memory addressing mode | No call: every initialization selects the horizontal mode, which needs the fewest commands. |
+| 21h, 22h | Column and page window of a transfer | `startFlush()`, `requestFlush()`, `requestFlushRect()` |
+| 23h | Fade out and blinking, 16 intervals | `setFadeMode()` |
+| 26h, 27h | Horizontal scroll, 8 speeds | `startHorizontalScrollOperation()`, `startHorizontalScroll()` |
+| 29h, 2Ah | Vertical and horizontal scroll | `startVerticalScrollOperation()`, `startVerticalScroll()` |
+| 2Ch, 2Dh | Content scroll by one column | No call: send the raw command, then wait for two frames. |
+| 2Eh, 2Fh | Stop and start of a scroll | `stopScroll()`, `startHorizontalScrollOperation()`, `startVerticalScrollOperation()` |
+| 40h-7Fh | Display start line, `Config::startLine` | `begin()`, `startInitialize()` |
+| 81h | Contrast, 255 steps | `setContrast()`, `setBrightness()` |
+| 8Dh | Charge pump, 3 voltages or off, `Config::chargePumpVoltage` | `begin()`, `startInitialize()`, `startShutdown()` |
+| A0h, A1h | Segment remap | `setFlipX()` |
+| A3h | Vertical scroll area | `setVerticalScrollArea()` |
+| A4h, A5h | All pixels on | `setAllPixelsOn()` |
+| A6h, A7h | Inverse display | `setInvert()` |
+| A8h | Multiplex ratio, `Config::height` in steps of 8 rows because a page has 8 rows | `begin()`, `startInitialize()` |
+| ADh | Reference current: external, 19 uA or 30 uA, `Config::iref` | `begin()`, `startInitialize()`, `applyPanelProfile()` |
+| AEh, AFh | Display off and on | `startSleep()`, `startWake()`, `setSleep()` |
+| C0h, C8h | COM scan direction | `setFlipY()` |
+| D3h | Display offset, `Config::displayOffset` | `begin()`, `startInitialize()` |
+| D5h | Clock divider and oscillator, `Config::clockDivide` and `Config::oscFrequency` | `begin()`, `startInitialize()` |
+| D6h | Zoom | `setZoom()` |
+| D9h | Pre-charge phases, `Config::prechargePhase1` and `Config::prechargePhase2` | `begin()`, `startInitialize()` |
+| DAh | COM pins, `Config::comPins` | `begin()`, `startInitialize()` |
+| DBh | VCOMH level, `Config::vcomh` | `begin()`, `startInitialize()` |
+| E3h | NOP | `probe()` |
+| Data | GDDRAM write | `getBuffer()`, `markDirtyRect()`, `startFlush()` |
+| Address | 3Ch or 3Dh, `Config::i2cAddress` | `attach()`, `begin()` |
+| RES# | Reset | No call: the pin belongs to the board. Call `invalidatePanelState()` after a pulse. |
+| Read | Status and GDDRAM read | No call: the chip has them only on its parallel interface. |
+| SPI, 6800, 8080 | The other interfaces | No call: this library is for I2C. |
+
 ## Error Handling
 
 Primary fallible APIs return `Status`:
@@ -701,8 +753,9 @@ if (!st.ok()) {
 ```
 
 The legacy `nextPage()` compatibility iterator returns `bool`; `false` means
-either completion or failure, so callers must inspect `lastError()` before
-starting another iteration. Memory-only drawing helpers clip or ignore invalid
+either completion or failure. Only after a failure `getFlushStatus().lastError`
+holds an error or `isPageIterating()` is still true. `lastError()` keeps the last
+error until `clearLastError()`, also over a good retry. Memory-only drawing helpers clip or ignore invalid
 coordinates as documented in their Doxygen contracts.
 
 Error codes:
@@ -1172,6 +1225,7 @@ See [the IDF guide](docs/IDF_PORT.md) for the native adapter contract.
 
 ```powershell
 python tools/check_core_timing_guard.py
+python tools/check_driver_tables.py
 python tools/check_cli_contract.py
 python tools/check_idf_example_contract.py
 python scripts/generate_version.py check

@@ -2,6 +2,9 @@
 /// @brief Native contract tests for SSD1315 lifecycle and health behavior.
 
 #include <unity.h>
+#include <cmath>
+#include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <sstream>
@@ -16,6 +19,7 @@ uint32_t gMillis = 0;
 uint32_t gMicros = 0;
 
 #include "SSD1315.h"
+#include "../FakePanel.h"
 #include "test_i2c_transport.cpp"
 
 namespace {
@@ -352,6 +356,8 @@ SSD1315::Status drawPrimitiveEquivalenceScene(SSD1315::SSD1315& display) {
   (void)display.drawText(82, 56, "Pg", true);
   return SSD1315::Ok();
 }
+
+#include "test_panel.cpp"
 
 }  // namespace
 
@@ -1118,6 +1124,34 @@ void test_wait_flush_leaves_successful_page_result_for_next_page() {
   TEST_ASSERT_EQUAL_UINT8(0u, display.currentPageIndex());
   TEST_ASSERT_TRUE(display.nextPage());
   TEST_ASSERT_EQUAL_UINT8(1u, display.currentPageIndex());
+}
+
+enum class EmptyFlush { NONE, COOPERATIVE, LEGACY, OFF_PANEL };
+
+void requestEmptyFlush(SSD1315::SSD1315& display, FakeBus& bus,
+                       EmptyFlush request, uint32_t requestId) {
+  const uint32_t writes = bus.writeCalls;
+  if (request == EmptyFlush::COOPERATIVE) {
+    TEST_ASSERT_TRUE(display.startFlush(operationOptions(requestId)).ok());
+    TEST_ASSERT_TRUE(display.pollOperation(bus.nowMs, 1, 128).ok());
+    if (display.isPageIterating()) {
+      const uint8_t window = display.currentPageIndex();
+      TEST_ASSERT_TRUE(display.nextPage());
+      TEST_ASSERT_EQUAL_UINT8(window, display.currentPageIndex());
+    }
+    SSD1315::OperationResult result;
+    takeSuccessfulOperation(display, result);
+    TEST_ASSERT_EQUAL_UINT32(requestId, result.requestId);
+    TEST_ASSERT_EQUAL_UINT16(0, result.transactionCount);
+    TEST_ASSERT_EQUAL_UINT32(0, result.bytesCompleted);
+    TEST_ASSERT_EQUAL_UINT16(0, result.dataChunkCount);
+  } else if (request == EmptyFlush::LEGACY) {
+    TEST_ASSERT_TRUE(display.requestFlush().ok());
+  } else if (request == EmptyFlush::OFF_PANEL) {
+    TEST_ASSERT_TRUE(display.requestFlushRect(128, 0, 1, 1).ok());
+  }
+  TEST_ASSERT_FALSE(display.isFlushing());
+  TEST_ASSERT_EQUAL_UINT32(writes, bus.writeCalls);
 }
 
 void test_wait_flush_returns_immediately_for_unadvanceable_panel_state() {
@@ -2721,7 +2755,7 @@ void test_wait_flush_timeout_preserves_page_iteration_error_ownership() {
   TEST_ASSERT_TRUE(display.isDirty());
   TEST_ASSERT_EQUAL_UINT32(failuresBefore, display.totalFailures());
   TEST_ASSERT_FALSE(display.nextPage());
-  TEST_ASSERT_EQUAL_UINT32(failuresBefore + 1u, display.totalFailures());
+  TEST_ASSERT_EQUAL_UINT32(failuresBefore, display.totalFailures());  // nothing was sent
   TEST_ASSERT_TRUE(display.isPageIterating());
   TEST_ASSERT_TRUE(display.isDirty());
 }
@@ -2790,6 +2824,122 @@ void test_clear_dirty_if_idle_preserves_active_and_failed_retry_state() {
   TEST_ASSERT_FALSE(display.isDirty());
   st = display.clearDirtyIfIdle();
   TEST_ASSERT_TRUE_MESSAGE(st.ok(), st.msg);
+}
+
+void checkDiscardedFlush(uint8_t pages, bool cooperative, bool discardDuring,
+                         EmptyFlush empty, bool restart) {
+  FakeBus bus;
+  SSD1315::SSD1315 display;
+  SSD1315::Config cfg = makeConfig(bus);
+  cfg.pageBufferPages = pages;
+  TEST_ASSERT_TRUE(display.begin(cfg).ok());
+  display.clearDirty();
+  display.setPixel(4, 0, true);
+  const uint32_t successes = display.totalSuccess();
+  const uint32_t writes = bus.writeCalls;
+  if (cooperative) {
+    TEST_ASSERT_TRUE(display.startFlush(operationOptions(10)).ok());
+    TEST_ASSERT_TRUE(display.pollOperation(bus.nowMs, 2, 128).inProgress());
+  } else {
+    TEST_ASSERT_TRUE(display.requestFlush().ok());
+    TEST_ASSERT_TRUE(display.pollFlush(bus.nowMs, 2, 128).inProgress());
+  }
+  TEST_ASSERT_EQUAL(SSD1315::Err::BUSY, display.clearDirtyIfIdle().code);
+  TEST_ASSERT_EQUAL(SSD1315::Err::BUSY, display.firstPage().code);
+  if (discardDuring) display.clearDirty();
+  bus.failWriteRemaining = 1;
+  bus.failResult = SSD1315::TransportResult::Timeout(-58);
+  if (cooperative) {
+    TEST_ASSERT_EQUAL(SSD1315::Err::I2C_TIMEOUT,
+                      display.pollOperation(bus.nowMs, 1, 128).code);
+    TEST_ASSERT_EQUAL(SSD1315::Err::BUSY, display.clearDirtyIfIdle().code);
+    TEST_ASSERT_EQUAL(SSD1315::Err::BUSY, display.firstPage().code);
+    SSD1315::OperationResult result;
+    TEST_ASSERT_TRUE(display.takeOperationResult(result).ok());
+    TEST_ASSERT_EQUAL(SSD1315::Err::I2C_TIMEOUT, result.status.code);
+  } else {
+    TEST_ASSERT_EQUAL(SSD1315::Err::I2C_TIMEOUT,
+                      display.pollFlush(bus.nowMs, 1, 128).code);
+  }
+  if (!discardDuring || pages == 8) {
+    // Discard during a full-buffer transfer invalidates the baseline. Its
+    // subsequent failure marks the entire frame dirty for a real retry.
+    TEST_ASSERT_EQUAL_HEX8(discardDuring ? 0xFF : 0x01,
+                           display.getFlushStatus().dirtyPages);
+    TEST_ASSERT_EQUAL(SSD1315::Err::STATE_ERROR, display.clearDirtyIfIdle().code);
+    TEST_ASSERT_EQUAL(SSD1315::Err::STATE_ERROR, display.firstPage().code);
+    display.clearDirty();
+  }
+  TEST_ASSERT_FALSE(display.isDirty());
+  TEST_ASSERT_FALSE(display.getSettings().gddramSynchronized);
+  requestEmptyFlush(display, bus, empty, 11);
+  TEST_ASSERT_EQUAL(empty == EmptyFlush::NONE ? SSD1315::FlushPhase::ERROR
+                                             : SSD1315::FlushPhase::IDLE,
+                    display.getFlushStatus().phase);
+  TEST_ASSERT_EQUAL(SSD1315::Err::I2C_TIMEOUT, display.getFlushStatus().lastError.code);
+  TEST_ASSERT_EQUAL(SSD1315::Err::I2C_TIMEOUT, display.lastError().code);
+  display.setPixel(85, 31, true);
+  TEST_ASSERT_EQUAL_HEX8(0x08, display.getFlushStatus().dirtyPages);
+  const SSD1315::Status st = restart ? display.firstPage() : display.clearDirtyIfIdle();
+  TEST_ASSERT_TRUE_MESSAGE(st.ok(), st.msg);
+  TEST_ASSERT_EQUAL(restart, display.isDirty());
+  TEST_ASSERT_FALSE(display.getSettings().gddramSynchronized);
+  TEST_ASSERT_EQUAL_UINT32(writes + 3, bus.writeCalls);
+  TEST_ASSERT_EQUAL_UINT32(successes, display.totalSuccess());
+  TEST_ASSERT_EQUAL_UINT32(1, display.totalFailures());
+}
+
+void checkFreshEditsAfterDiscard(bool discardDuring) {
+  for (uint8_t pages : {4, 8}) {
+    for (bool cooperative : {false, true}) {
+      for (EmptyFlush empty : {EmptyFlush::NONE, EmptyFlush::LEGACY,
+                               EmptyFlush::COOPERATIVE, EmptyFlush::OFF_PANEL}) {
+        for (bool restart : {false, true}) {
+          checkDiscardedFlush(pages, cooperative, discardDuring, empty, restart);
+        }
+      }
+    }
+  }
+}
+
+void test_discarded_flush_does_not_protect_fresh_edits() {
+  checkFreshEditsAfterDiscard(false);
+}
+
+void test_discard_during_flush_does_not_protect_fresh_edits() {
+  checkFreshEditsAfterDiscard(true);
+}
+
+void test_cancelled_flush_protects_only_retained_data() {
+  for (bool cooperative : {false, true}) {
+    FakeBus bus;
+    SSD1315::SSD1315 display;
+    SSD1315::Config cfg = makeConfig(bus);
+    cfg.pageBufferPages = 4;
+    TEST_ASSERT_TRUE(display.begin(cfg).ok());
+    TEST_ASSERT_TRUE(display.firstPage().ok());
+    if (cooperative) {
+      TEST_ASSERT_TRUE(display.startFlush(operationOptions(10)).ok());
+      TEST_ASSERT_TRUE(display.cancelOperation().ok());
+      SSD1315::OperationResult result;
+      TEST_ASSERT_TRUE(display.takeOperationResult(result).ok());
+      TEST_ASSERT_EQUAL(SSD1315::Err::CANCELLED, result.status.code);
+    } else {
+      TEST_ASSERT_TRUE(display.requestFlush().ok());
+      display.invalidatePanelState();
+    }
+    display.clearLastError();
+    TEST_ASSERT_TRUE(display.lastError().ok());
+    TEST_ASSERT_EQUAL(SSD1315::Err::CANCELLED, display.getFlushStatus().lastError.code);
+    TEST_ASSERT_EQUAL(SSD1315::Err::STATE_ERROR, display.clearDirtyIfIdle().code);
+    TEST_ASSERT_EQUAL(SSD1315::Err::STATE_ERROR, display.firstPage().code);
+    display.clearDirty();
+    TEST_ASSERT_FALSE(display.isPageIterating());
+    display.setPixel(85, 31, true);
+    TEST_ASSERT_TRUE(display.clearDirtyIfIdle().ok());
+    TEST_ASSERT_EQUAL_UINT32(0, display.totalFailures());
+    TEST_ASSERT_FALSE(display.getSettings().gddramSynchronized);
+  }
 }
 
 void test_flush_retry_replays_failed_dirty_byte() {
@@ -3388,6 +3538,99 @@ void prepareCircleBackground(SSD1315::SSD1315& display, bool on) {
     display.fill();
   }
   display.clearDirty();
+}
+
+void test_circle_radius_five_octant_and_clipped_intersections() {
+  FakeBus bus;
+  for (uint8_t pages : {8, 1}) {
+    SSD1315::Config cfg = makeConfig(bus);
+    cfg.pageBufferPages = pages;
+    SSD1315::SSD1315 display;
+    TEST_ASSERT_TRUE(display.attach(cfg).ok());
+    for (bool on : {true, false}) {
+      prepareCircleBackground(display, on);
+      display.drawCircle(8, 0, 5, on);
+      for (int y = 0; y <= 6; ++y) {
+        for (int x = y; x <= 6; ++x) {
+          const bool expected = (x == 5 && (y == 0 || y == 1 || y == 2)) ||
+                                (x == 4 && y == 3);
+          TEST_ASSERT_EQUAL(expected, display.getPixel(8 + x, y) == on);
+        }
+      }
+
+      prepareCircleBackground(display, on);
+      display.drawCircle(-4, -3, 5, on);
+      TEST_ASSERT_EQUAL(on, display.getPixel(0, 0));
+      prepareCircleBackground(display, on);
+      display.fillCircle(-4, -3, 5, on);
+      TEST_ASSERT_EQUAL(on, display.getPixel(0, 0));
+      prepareCircleBackground(display, on);
+      display.fillCircle(-22, -21, 31, on);
+      TEST_ASSERT_EQUAL(on, display.getPixel(0, 0));
+    }
+  }
+  TEST_ASSERT_EQUAL_UINT32(0, bus.writeCalls);
+}
+
+// Tile the entire circle, including a one-pixel margin, across 128x64 panels.
+// Collect the windows before checking neighbors across panel and page edges.
+void renderCircleMask(SSD1315::SSD1315& display, FakeBus& bus, int r, bool on,
+                      bool filled, bool (&mask)[131][131]) {
+  TEST_ASSERT_TRUE(display.firstPage().ok());
+  const int rows = display.getBufferSize() / 128 * 8;
+  for (int row = 0; row < 64; row += rows) {
+    TEST_ASSERT_EQUAL(row, display.pageBufferYOffset());
+    for (int top = 0; top < 131; top += 64) {
+      for (int left = 0; left < 131; left += 128) {
+        if (on) display.clear();
+        else display.fill();
+        if (filled) display.fillCircle(65 - left, 65 - top, r, on);
+        else display.drawCircle(65 - left, 65 - top, r, on);
+        for (int y = row; y < row + rows && y < 64 && top + y < 131; ++y) {
+          for (int x = 0; x < 128 && left + x < 131; ++x) {
+            mask[top + y][left + x] = display.getPixel(x, y) == on;
+          }
+        }
+      }
+    }
+    if (display.isPageBufferMode()) {
+      TEST_ASSERT_TRUE(display.requestFlush().ok());
+      drainFlush(display, bus);
+      TEST_ASSERT_EQUAL(row + rows < 64, display.nextPage());
+    }
+  }
+}
+
+void test_circle_outline_distance_and_filled_border() {
+  FakeBus bus;
+  for (uint8_t pages : {8, 3}) {
+    SSD1315::Config cfg = makeConfig(bus);
+    cfg.pageBufferPages = pages;
+    SSD1315::SSD1315 display;
+    TEST_ASSERT_TRUE(display.begin(cfg).ok());
+    for (bool on : {true, false}) {
+      for (int r = 0; r <= 64; ++r) {
+        bus.clearTransactions();
+        bool outline[131][131] = {};
+        bool filled[131][131] = {};
+        renderCircleMask(display, bus, r, on, false, outline);
+        renderCircleMask(display, bus, r, on, true, filled);
+        for (int y = 1; y <= 129; ++y) {
+          for (int x = 1; x <= 129; ++x) {
+            const int dx = x - 65;
+            const int dy = y - 65;
+            const double distance = std::sqrt(dx * dx + dy * dy);
+            if (distance <= r) TEST_ASSERT_TRUE(filled[y][x]);
+            if (outline[y][x]) TEST_ASSERT_TRUE(std::abs(distance - r) < 0.51);
+            const bool border = filled[y][x] &&
+                (!filled[y - 1][x] || !filled[y + 1][x] ||
+                 !filled[y][x - 1] || !filled[y][x + 1]);
+            TEST_ASSERT_EQUAL(border, outline[y][x]);
+          }
+        }
+      }
+    }
+  }
 }
 
 void assertFilledCircleSymmetry(const SSD1315::SSD1315& display, int16_t cx,
@@ -4700,7 +4943,7 @@ void test_owner_safe_power_admission_and_wake_cancellation_dirty_state() {
   TEST_ASSERT_TRUE(display.pollOperation(wakeStartMs + 1, 1, 1).inProgress());
   TEST_ASSERT_EQUAL_UINT32(beforeDeadline, bus.writeCalls);
   TEST_ASSERT_FALSE(display.controlStateDirty());
-  TEST_ASSERT_TRUE(display.pollOperation(wakeStartMs + 21, 0, 1).ok());
+  TEST_ASSERT_TRUE(display.pollOperation(wakeStartMs + 22, 0, 1).ok());
   TEST_ASSERT_EQUAL_UINT32(beforeDeadline, bus.writeCalls);
   TEST_ASSERT_TRUE(display.takeOperationResult(result).ok());
   TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(SSD1315::OperationState::SUCCEEDED),
@@ -4844,9 +5087,9 @@ void test_cooperative_wake_delay_is_zero_i2c_and_wrap_safe() {
   const uint32_t writesDuringDelay = bus.writeCalls;
   TEST_ASSERT_TRUE(display.pollOperation(UINT32_MAX, 8, 1).inProgress());
   TEST_ASSERT_TRUE(display.pollOperation(4, 8, 1).inProgress());
-  TEST_ASSERT_TRUE(display.pollOperation(8, 8, 1).inProgress());
+  TEST_ASSERT_TRUE(display.pollOperation(9, 8, 1).inProgress());
   TEST_ASSERT_EQUAL_UINT32(writesDuringDelay, bus.writeCalls);
-  TEST_ASSERT_TRUE(display.pollOperation(9, 8, 1).ok());
+  TEST_ASSERT_TRUE(display.pollOperation(10, 8, 1).ok());
   TEST_ASSERT_EQUAL_UINT32(writesDuringDelay, bus.writeCalls);
 
   takeSuccessfulOperation(display, result);
@@ -4876,8 +5119,8 @@ void test_cooperative_display_on_guard_starts_after_transport_callback() {
 
   const uint32_t writesAfterDisplayOn = bus.writeCalls;
   TEST_ASSERT_TRUE(display.pollOperation(150, 0, 1).inProgress());
-  TEST_ASSERT_TRUE(display.pollOperation(159, 0, 1).inProgress());
-  TEST_ASSERT_TRUE(display.pollOperation(160, 0, 1).ok());
+  TEST_ASSERT_TRUE(display.pollOperation(160, 0, 1).inProgress());
+  TEST_ASSERT_TRUE(display.pollOperation(161, 0, 1).ok());
   TEST_ASSERT_EQUAL_UINT32(writesAfterDisplayOn, bus.writeCalls);
   takeSuccessfulOperation(display, result);
 }
@@ -4902,7 +5145,7 @@ void test_invalid_poll_budget_does_not_advance_legacy_power_guard() {
   TEST_ASSERT_TRUE(display.pollOperation(invalidPollMs + 20, 0, 1).ok());
   TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(SSD1315::PanelPowerState::STARTING),
       static_cast<uint8_t>(display.panelPowerState()));
-  TEST_ASSERT_TRUE(display.pollOperation(invalidPollMs + 40, 0, 1).ok());
+  TEST_ASSERT_TRUE(display.pollOperation(invalidPollMs + 41, 0, 1).ok());
   TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(SSD1315::PanelPowerState::ON),
       static_cast<uint8_t>(display.panelPowerState()));
   TEST_ASSERT_EQUAL_UINT32(writesBefore, bus.writeCalls);
@@ -4930,7 +5173,7 @@ void test_invalid_poll_flush_budget_does_not_advance_legacy_power_guard() {
   TEST_ASSERT_TRUE(display.pollFlush(invalidPollMs, 0, 0).inProgress());
   TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(SSD1315::PanelPowerState::STARTING),
       static_cast<uint8_t>(display.panelPowerState()));
-  TEST_ASSERT_TRUE(display.pollFlush(invalidPollMs + 20, 0, 0).inProgress());
+  TEST_ASSERT_TRUE(display.pollFlush(invalidPollMs + 21, 0, 0).inProgress());
   TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(SSD1315::PanelPowerState::ON),
       static_cast<uint8_t>(display.panelPowerState()));
   TEST_ASSERT_EQUAL_UINT32(writesBefore, bus.writeCalls);
@@ -5215,7 +5458,7 @@ void test_cooperative_poll_boundaries_and_zero_i2c_delay_completion() {
   TEST_ASSERT_TRUE(display.pollOperation(bus.nowMs, 1, 1).inProgress());
   const uint32_t writesDuringDelay = bus.writeCalls;
   TEST_ASSERT_TRUE(display.pollOperation(bus.nowMs + 10, 0, 1).inProgress());
-  TEST_ASSERT_TRUE(display.pollOperation(bus.nowMs + 20, 0, 1).ok());
+  TEST_ASSERT_TRUE(display.pollOperation(bus.nowMs + 21, 0, 1).ok());
   TEST_ASSERT_EQUAL_UINT32(writesDuringDelay, bus.writeCalls);
   takeSuccessfulOperation(display, result);
   TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(SSD1315::PanelPowerState::ON),
@@ -5678,6 +5921,110 @@ void test_display_on_rechecks_gddram_after_admission_and_resync_flush() {
       countCommand(bus, SSD1315::cmd::DISPLAY_ON));
 }
 
+void checkEmptyPageFlushes(uint8_t pages, bool cooperative, EmptyFlush empty,
+                           uint8_t repeats) {
+  FakeBus bus;
+  SSD1315::SSD1315 display;
+  SSD1315::Config cfg = makeConfig(bus);
+  cfg.pageBufferPages = pages;
+  attachAndInitialize(display, bus, cfg);
+  bus.clearTransactions();
+  TEST_ASSERT_TRUE(display.firstPage().ok());
+  uint32_t requestId = 2;
+  SSD1315::OperationResult result;
+  for (uint8_t page = 0; page < 8; page += pages) {
+    TEST_ASSERT_EQUAL(page * 8, display.pageBufferYOffset());
+    const uint32_t successes = display.totalSuccess();
+    display.setPixel(page, page * 8, true);
+    if (cooperative) {
+      TEST_ASSERT_TRUE(display.startFlush(operationOptions(requestId)).ok());
+      pollOperationUntilTerminal(display, bus);
+      takeSuccessfulOperation(display, result);
+      TEST_ASSERT_EQUAL_UINT32(requestId, result.requestId);
+      ++requestId;
+    } else {
+      TEST_ASSERT_TRUE(display.requestFlush().ok());
+      drainFlush(display, bus);
+    }
+    TEST_ASSERT_FALSE(display.isDirty());
+    const uint32_t writes = bus.writeCalls;
+    for (uint8_t i = 0; i < repeats; ++i) {
+      requestEmptyFlush(display, bus, empty, requestId++);
+    }
+    const bool more = page + pages < 8;
+    TEST_ASSERT_EQUAL(more, display.nextPage());
+    TEST_ASSERT_FALSE(display.isFlushing());
+    TEST_ASSERT_EQUAL(more, display.isPageIterating());
+    TEST_ASSERT_EQUAL_UINT32(writes, bus.writeCalls);
+    TEST_ASSERT_EQUAL_UINT32(successes + 1, display.totalSuccess());
+    TEST_ASSERT_EQUAL_UINT32(0, display.totalFailures());
+  }
+  // Two address writes and two 64-byte data writes per physical page.
+  TEST_ASSERT_EQUAL_UINT32(32, bus.transactionCount);
+  uint8_t ram[8][128];
+  decodeFrame(bus, 0, bus.transactionCount, 64, ram);
+  TEST_ASSERT_TRUE(display.getSettings().gddramSynchronized);
+  TEST_ASSERT_TRUE(display.startWake(operationOptions(requestId)).ok());
+  pollOperationUntilTerminal(display, bus);
+  takeSuccessfulOperation(display, result);
+}
+
+void test_empty_flushes_preserve_completed_page_windows() {
+  for (uint8_t pages : {1, 3, 7}) {
+    for (bool cooperative : {true, false}) {
+      for (EmptyFlush empty : {EmptyFlush::COOPERATIVE, EmptyFlush::LEGACY,
+                               EmptyFlush::OFF_PANEL}) {
+        for (uint8_t repeats : {1, 5}) {
+          checkEmptyPageFlushes(pages, cooperative, empty, repeats);
+        }
+      }
+    }
+  }
+}
+
+void test_empty_flushes_consume_done_outside_iteration() {
+  for (EmptyFlush empty : {EmptyFlush::COOPERATIVE, EmptyFlush::LEGACY,
+                           EmptyFlush::OFF_PANEL}) {
+    FakeBus bus;
+    SSD1315::SSD1315 display;
+    TEST_ASSERT_TRUE(display.begin(makeConfig(bus)).ok());
+    display.setPixel(4, 0, true);
+    TEST_ASSERT_TRUE(display.requestFlush().ok());
+    drainFlush(display, bus);
+    TEST_ASSERT_EQUAL(SSD1315::FlushPhase::DONE, display.getFlushStatus().phase);
+    const uint32_t successes = display.totalSuccess();
+    requestEmptyFlush(display, bus, empty, 10);
+    TEST_ASSERT_EQUAL(SSD1315::FlushPhase::IDLE, display.getFlushStatus().phase);
+    TEST_ASSERT_EQUAL_UINT32(successes, display.totalSuccess());
+  }
+}
+
+void test_flush_after_window_mutation_is_not_empty() {
+  FakeBus bus;
+  SSD1315::SSD1315 display;
+  SSD1315::Config cfg = makeConfig(bus);
+  cfg.pageBufferPages = 1;
+  attachAndInitialize(display, bus, cfg);
+  TEST_ASSERT_TRUE(display.firstPage().ok());
+  TEST_ASSERT_TRUE(display.startFlush(operationOptions(2)).ok());
+  TEST_ASSERT_TRUE(display.pollOperation(bus.nowMs, 3, 128).inProgress());
+  display.setPixel(0, 0, true);
+  pollOperationUntilTerminal(display, bus);
+  SSD1315::OperationResult result;
+  takeSuccessfulOperation(display, result);
+  TEST_ASSERT_TRUE(display.isDirty());
+  bus.clearTransactions();
+  TEST_ASSERT_TRUE(display.startFlush(operationOptions(3)).ok());
+  pollOperationUntilTerminal(display, bus);
+  takeSuccessfulOperation(display, result);
+  TEST_ASSERT_EQUAL_UINT32(128, result.bytesCompleted);
+  TEST_ASSERT_EQUAL_UINT32(4, bus.transactionCount);
+  TEST_ASSERT_EQUAL_HEX8(0x01, bus.transactions[2].data[1]);
+  TEST_ASSERT_TRUE(display.nextPage());
+  TEST_ASSERT_EQUAL_UINT8(1, display.currentPageIndex());
+  TEST_ASSERT_FALSE(display.isFlushing());
+}
+
 void test_page_iteration_retries_mutation_before_advancing_window() {
   FakeBus bus;
   SSD1315::SSD1315 display;
@@ -5792,7 +6139,7 @@ void test_resync_deadline_during_flush_and_display_on_guard_has_no_late_i2c() {
     }
     const uint32_t afterDisplayOn = bus.writeCalls;
     TEST_ASSERT_TRUE(display.pollOperation(200, 0, 128).inProgress());
-    TEST_ASSERT_TRUE(display.pollOperation(210, 0, 128).ok());
+    TEST_ASSERT_TRUE(display.pollOperation(211, 0, 128).ok());
     TEST_ASSERT_EQUAL_UINT32(afterDisplayOn, bus.writeCalls);
     SSD1315::OperationResult result;
     TEST_ASSERT_TRUE(display.takeOperationResult(result).ok());
@@ -6344,6 +6691,7 @@ void test_version_header_uses_canonical_namespace() {
 
 int main(int, char**) {
   UNITY_BEGIN();
+  runPanelTests();
   RUN_TEST(test_status_ok);
   RUN_TEST(test_status_helpers);
   RUN_TEST(test_init_wire_propagates_pins_clock_and_timeout);
@@ -6431,6 +6779,9 @@ int main(int, char**) {
   RUN_TEST(test_wait_flush_timeout_preserves_page_iteration_error_ownership);
   RUN_TEST(test_flush_error_preserves_dirty_flags_and_updates_health_once);
   RUN_TEST(test_clear_dirty_if_idle_preserves_active_and_failed_retry_state);
+  RUN_TEST(test_discarded_flush_does_not_protect_fresh_edits);
+  RUN_TEST(test_discard_during_flush_does_not_protect_fresh_edits);
+  RUN_TEST(test_cancelled_flush_protects_only_retained_data);
   RUN_TEST(test_flush_retry_replays_failed_dirty_byte);
   RUN_TEST(test_flush_error_reaches_offline_immediately_when_threshold_is_one);
   RUN_TEST(test_clear_after_fill_flush_sends_zero_payload);
@@ -6450,6 +6801,8 @@ int main(int, char**) {
   RUN_TEST(test_draw_line_clipping_rounds_half_away_from_zero);
   RUN_TEST(test_draw_line_corner_clipping_uses_original_line);
   RUN_TEST(test_draw_char_extreme_coordinates_do_not_narrow_onto_panel);
+  RUN_TEST(test_circle_radius_five_octant_and_clipped_intersections);
+  RUN_TEST(test_circle_outline_distance_and_filled_border);
   RUN_TEST(test_fill_circle_draws_small_radii_symmetrically);
   RUN_TEST(test_fill_circle_erases_small_radii_symmetrically);
   RUN_TEST(test_fill_circle_is_symmetric_in_first_page_window);
@@ -6504,6 +6857,9 @@ int main(int, char**) {
   RUN_TEST(test_blocking_clock_stall_marks_command_state_uncertain);
   RUN_TEST(test_wake_requires_complete_gddram_baseline_not_only_clean_dirty_bits);
   RUN_TEST(test_display_on_rechecks_gddram_after_admission_and_resync_flush);
+  RUN_TEST(test_empty_flushes_preserve_completed_page_windows);
+  RUN_TEST(test_empty_flushes_consume_done_outside_iteration);
+  RUN_TEST(test_flush_after_window_mutation_is_not_empty);
   RUN_TEST(test_page_iteration_retries_mutation_before_advancing_window);
   RUN_TEST(test_partial_page_render_flushes_full_windows_before_wake);
   RUN_TEST(test_resync_deadline_during_flush_and_display_on_guard_has_no_late_i2c);

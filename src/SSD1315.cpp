@@ -236,6 +236,9 @@ bool isControlStateUncertainError(const Status& st) {
   }
 }
 
+constexpr uint32_t MAX_CLOCK_STEP_BACK_MS = 60000;
+constexpr uint32_t MAX_CLOCK_STEP_MS = 100;
+
 uint32_t saturatedAdd(uint32_t a, uint32_t b) {
   const uint32_t room = UINT32_MAX - a;
   return (b > room) ? UINT32_MAX : (a + b);
@@ -246,6 +249,19 @@ uint32_t saturatedMul(uint32_t value, uint32_t factor) {
     return UINT32_MAX;
   }
   return value * factor;
+}
+
+/// Time since the start. A reading up to 60 s older than the start counts as zero.
+uint32_t elapsedMs(uint32_t nowMs, uint32_t startMs) {
+  const uint32_t elapsed = nowMs - startMs;
+  return elapsed > UINT32_MAX - MAX_CLOCK_STEP_BACK_MS ? 0u : elapsed;
+}
+
+/// A wait in whole clock steps, and one step more because the start lies inside of a step.
+bool waitIsOver(uint32_t nowMs, uint32_t startMs, uint32_t waitMs, uint32_t stepMs) {
+  const uint64_t needed = ((static_cast<uint64_t>(waitMs) + stepMs - 1u) / stepMs + 1u) * stepMs;
+  const uint64_t longest = UINT32_MAX - MAX_CLOCK_STEP_BACK_MS;
+  return elapsedMs(nowMs, startMs) >= (needed < longest ? needed : longest);
 }
 
 uint32_t waitFlushStallGuardIterations(uint32_t timeoutMs, uint32_t i2cTimeoutMs) {
@@ -583,6 +599,7 @@ void SSD1315::_resetRuntimeState() {
   _flushStartMs = 0;
   _flushStarted = false;
   _flushAccounted = false;
+  _flushRetryPending = false;
   _lastError = Ok();
   _flushBytesCompleted = 0;
   _flushDataChunkCount = 0;
@@ -593,6 +610,9 @@ void SSD1315::_resetRuntimeState() {
   _operationResultReady = false;
   _lastOperationRequestId = 0;
   _initStep = 0;
+  _operationPolled = false;
+  _operationStartMs = 0;
+  _operationLimitMs = 0;
   _operationDelayStartMs = 0;
   _operationDelayStarted = false;
   _operationScrollLeft = false;
@@ -703,6 +723,9 @@ Status SSD1315::_validateConfig(const Config& config,
   if (config.i2cTimeoutMs == 0) {
     return Error(Err::INVALID_CONFIG, "i2cTimeoutMs must be > 0");
   }
+  if (config.clockStepMs == 0 || config.clockStepMs > MAX_CLOCK_STEP_MS) {
+    return Error(Err::INVALID_CONFIG, "clockStepMs must be 1..100");
+  }
   if (config.byteBudgetPerTick == 0) {
     return Error(Err::INVALID_CONFIG, "byteBudgetPerTick must be > 0");
   }
@@ -786,10 +809,6 @@ Status SSD1315::attach(const Config& config) {
 
 void SSD1315::detach() noexcept {
   _resetRuntimeState();
-}
-
-bool SSD1315::_deadlineReached(uint32_t nowMs, uint32_t deadlineMs) {
-  return static_cast<int32_t>(nowMs - deadlineMs) >= 0;
 }
 
 EffectState SSD1315::_effectForFailure(const Status& status,
@@ -882,6 +901,7 @@ Status SSD1315::_startOperation(OperationKind kind,
   _operationResultReady = false;
   _lastOperationRequestId = options.requestId;
   _operationDelayStarted = false;
+  _operationPolled = false;
   _initStep = 0;
 
   switch (kind) {
@@ -1052,18 +1072,20 @@ Status SSD1315::_pollInitializePhase() {
                                   st, _operation.transactionCount > 1));
   }
   _operation.effect = EffectState::PARTIAL;
+  if (_initStep == 0) {
+    _sleeping = true;
+    _panelPowerState = PanelPowerState::OFF;
+    _powerState = PowerState::OFF;
+    _operation.power = _panelPowerState;
+  }
   ++_initStep;
   if (_initStep < INIT_STEP_COUNT) {
     return Error(Err::IN_PROGRESS, "initialize in progress");
   }
 
   _initialized = true;
-  _sleeping = true;
   _allPixelsOn = false;
   _verticalScrollRows = _config.height;
-  _panelPowerState = PanelPowerState::OFF;
-  _powerState = PowerState::OFF;
-  _operation.power = _panelPowerState;
   _clearControlStateDirty();
   _gddramSynchronized = false;
   markAllDirty();
@@ -1130,8 +1152,7 @@ Status SSD1315::_failOperation(const Status& status, EffectState effect,
     if (isFlushing() && !_gddramSynchronized && !isPageBufferMode()) {
       markAllDirty();
     }
-    _flushError = status;
-    _flushState = FlushState::ERROR;
+    _recordFlushError(status);
     _flushStarted = false;
     _flushAccounted = true;
   } else if (_operation.kind == OperationKind::RESYNC &&
@@ -1200,6 +1221,14 @@ Status SSD1315::pollOperation(uint32_t nowMs, uint8_t maxTransactions,
   if (!_operationActive()) {
     return _operationResultReady ? _operation.status : Ok();
   }
+  if (!_operationPolled) {
+    // The first poll turns the absolute deadline into a time limit. A deadline
+    // that is half the clock range or more ahead lies in the past.
+    _operationPolled = true;
+    _operationStartMs = nowMs;
+    _operationLimitMs = _operationOptions.deadlineMs - nowMs;
+    if (_operationLimitMs > static_cast<uint32_t>(INT32_MAX)) _operationLimitMs = 0;
+  }
   if (_operation.phase == OperationPhase::DISPLAY_ON_DELAY) {
     if (!_operationDelayStarted) {
       // The DISPLAY_ON callback is synchronous and may consume most of its
@@ -1209,7 +1238,7 @@ Status SSD1315::pollOperation(uint32_t nowMs, uint8_t maxTransactions,
       _operationDelayStarted = true;
       return Error(Err::IN_PROGRESS, "display-on delay");
     }
-    if ((nowMs - _operationDelayStartMs) >= _config.displayOnDelayMs) {
+    if (waitIsOver(nowMs, _operationDelayStartMs, _config.displayOnDelayMs, _config.clockStepMs)) {
       _panelPowerState = PanelPowerState::ON;
       _powerState = PowerState::READY;
       _finishOperation();
@@ -1220,15 +1249,15 @@ Status SSD1315::pollOperation(uint32_t nowMs, uint8_t maxTransactions,
   if (_operationOptions.useDeadline && maxTransactions > 1u) {
     maxTransactions = 1u;
   }
-  if (_operationOptions.useDeadline &&
-      _deadlineReached(nowMs, _operationOptions.deadlineMs)) {
+  const uint32_t elapsed = elapsedMs(nowMs, _operationStartMs);
+  if (_operationOptions.useDeadline && elapsed >= _operationLimitMs) {
     return _terminateOperation(
         Error(Err::TIMEOUT, "operation deadline expired"),
         OperationState::TIMED_OUT);
   }
   _transportTimeoutMs = _config.i2cTimeoutMs;
   if (_operationOptions.useDeadline) {
-    const uint32_t remainingMs = _operationOptions.deadlineMs - nowMs;
+    const uint32_t remainingMs = _operationLimitMs - elapsed;
     if (remainingMs < _transportTimeoutMs) {
       _transportTimeoutMs = remainingMs;
     }
@@ -1553,9 +1582,8 @@ void SSD1315::invalidatePanelState() {
     (void)cancelOperation();
   } else if (isFlushing()) {
     // Local cancellation is observable but is not a transport-health failure.
-    _flushError = Error(Err::CANCELLED, "flush cancelled by panel invalidation");
+    _recordFlushError(Error(Err::CANCELLED, "flush cancelled by panel invalidation"));
     _lastError = _flushError;
-    _flushState = FlushState::ERROR;
     _flushStarted = false;
     _flushAccounted = true;
   }
@@ -2003,8 +2031,7 @@ void SSD1315::tickPowerOn(uint32_t nowMs) {
     _powerOnDelayStarted = true;
     return;
   }
-  // Unsigned subtraction handles 32-bit clock rollover correctly.
-  if (nowMs - _powerOnMs >= _config.displayOnDelayMs) {
+  if (waitIsOver(nowMs, _powerOnMs, _config.displayOnDelayMs, _config.clockStepMs)) {
     _powerState = PowerState::READY;
     _powerOnDelayStarted = false;
     if (!_sleeping) _panelPowerState = PanelPowerState::ON;
@@ -2020,6 +2047,12 @@ Status SSD1315::pollFlush(uint32_t nowMs, uint8_t maxInstructions,
   return _pollFlushInternal(nowMs, maxInstructions, byteBudget);
 }
 
+void SSD1315::_recordFlushError(const Status& st) {
+  _flushError = st;
+  _flushState = FlushState::ERROR;
+  _flushRetryPending = isDirty();
+}
+
 Status SSD1315::_failFlush(const Status& st) {
   // One terminal-failure path for every flush instruction. Health is published
   // here only for a plain legacy flush; page iteration and cooperative
@@ -2029,10 +2062,11 @@ Status SSD1315::_failFlush(const Status& st) {
     // full rewrite for an application-admitted retry, without replaying here.
     markAllDirty();
   }
-  _flushError = st;
+  _recordFlushError(st);
   _lastError = st;  // Immediate diagnostics.
-  _flushState = FlushState::ERROR;
-  if (!_inPageIteration && !_operationActive()) {
+  if (_flushTransactionCount == 0) {
+    _flushAccounted = true;  // Nothing was sent, so the transport did not fail.
+  } else if (!_inPageIteration && !_operationActive()) {
     _updateHealth(st);
     _flushAccounted = true;
   }
@@ -2113,8 +2147,7 @@ Status SSD1315::_pollFlushInternal(uint32_t nowMs, uint8_t maxInstructions,
 
   // Check timeout
   if (_config.flushTimeoutMs > 0) {
-    uint32_t elapsed = nowMs - _flushStartMs;
-    if (elapsed >= _config.flushTimeoutMs) {
+    if (elapsedMs(nowMs, _flushStartMs) >= _config.flushTimeoutMs) {
       return _failFlush(Error(Err::TIMEOUT, "flush timeout"));
     }
   }
@@ -2223,24 +2256,17 @@ Status SSD1315::_pollFlushInternal(uint32_t nowMs, uint8_t maxInstructions,
           _dirtyMaxCol[_flushPage] = 0x00;
         }
 
-        _flushPage++;
-        bool found = false;
-        while (_flushPage <= _flushEndPage) {
-          if (_dirtyPages & static_cast<uint8_t>(1u << _flushPage)) {
-            _flushMinCol = _dirtyMinCol[_flushPage];
-            _flushMaxCol = _dirtyMaxCol[_flushPage];
-            if (_flushMaxCol >= _flushMinCol) {
-              _flushCol = _flushMinCol;
-              _flushPageGeneration = _dirtyGeneration[_flushPage];
-              _flushState = FlushState::SET_COL_ADDR;
-              found = true;
-              break;
-            }
-          }
-          _flushPage++;
-        }
+        uint8_t next = static_cast<uint8_t>(_flushPage + 1u);
+        while (next <= _flushEndPage && (_dirtyPages & static_cast<uint8_t>(1u << next)) == 0) ++next;
 
-        if (!found) {
+        if (next <= _flushEndPage) {
+          _flushPage = next;
+          _flushMinCol = _dirtyMinCol[next];
+          _flushMaxCol = _dirtyMaxCol[next];
+          _flushCol = _flushMinCol;
+          _flushPageGeneration = _dirtyGeneration[next];
+          _flushState = FlushState::SET_COL_ADDR;
+        } else {
           _flushState = FlushState::DONE;
           if (!isPageBufferMode() &&
               _flushBytesCompleted == getBufferSize()) {
@@ -2284,20 +2310,30 @@ Status SSD1315::requestFlush() {
   return _requestFlushInternal();
 }
 
-Status SSD1315::_requestFlushInternal() {
+Status SSD1315::_flushRefusal(bool dirty) const {
   if (!_initialized) {
     return Error(Err::NOT_INITIALIZED, "not initialized");
   }
-  // If the caller requests a new flush before tick() consumes terminal state,
-  // account it now to keep health tracking exact.
-  (void)_consumeTerminalFlush();
-
   if (isFlushing()) {
     return Error(Err::BUSY, "flush in progress");
   }
   if (_controlStateDirty) {
     return Error(Err::CONTROL_STATE_UNKNOWN,
                  "panel state unknown; resync required");
+  }
+  if (dirty && _scrollActive) {
+    return Error(Err::STATE_ERROR, "scroll active; stop scroll before flushing GDDRAM");
+  }
+  return Ok();
+}
+
+Status SSD1315::_requestFlushInternal() {
+  const Status refusal = _flushRefusal(isDirty());
+  if (!refusal.ok()) return refusal;  // and nothing has changed
+
+  // An empty request leaves the completed window for nextPage().
+  if (!_pageIterationOwnsFlushResult() || isDirty()) {
+    (void)_consumeTerminalFlush();
   }
 
   _flushBytesCompleted = 0;
@@ -2306,11 +2342,7 @@ Status SSD1315::_requestFlushInternal() {
 
   // Find first dirty page
   if (_dirtyPages == 0) {
-    _flushState = FlushState::IDLE;
     return Ok();
-  }
-  if (_scrollActive) {
-    return Error(Err::STATE_ERROR, "scroll active; stop scroll before flushing GDDRAM");
   }
 
   bool foundFirst = false;
@@ -2357,6 +2389,7 @@ Status SSD1315::_requestFlushInternal() {
   _flushState = FlushState::SET_COL_ADDR;
   _flushStarted = false;  // Timer latches on first tick()/pollFlush() caller timestamp.
   _flushAccounted = false;
+  _flushRetryPending = false;
   _flushError = Ok();
 
   return Ok();
@@ -2370,8 +2403,6 @@ Status SSD1315::requestFlushRect(int16_t x, int16_t y, int16_t w, int16_t h) {
   if (!_initialized) {
     return Error(Err::NOT_INITIALIZED, "not initialized");
   }
-  (void)_consumeTerminalFlush();
-
   if (isFlushing()) {
     return Error(Err::BUSY, "flush in progress");
   }
@@ -2380,8 +2411,13 @@ Status SSD1315::requestFlushRect(int16_t x, int16_t y, int16_t w, int16_t h) {
   // visible at all requests no transfer.
   int32_t x0 = 0, y0 = 0, x1 = 0, y1 = 0;
   if (!_clipRect(x, y, w, h, x0, y0, x1, y1)) {
+    if (!_pageIterationOwnsFlushResult()) {
+      (void)_consumeTerminalFlush();
+    }
     return Ok();
   }
+  const Status refusal = _flushRefusal(true);
+  if (!refusal.ok()) return refusal;  // before the rectangle counts as changed
   markDirtyRect(x, y, w, h);
   return requestFlush();
 }
@@ -2455,7 +2491,6 @@ Status SSD1315::waitFlush(uint32_t nowMs, uint32_t timeoutMs) {
       waitFlushStallGuardIterations(timeoutMs, _config.i2cTimeoutMs);
 
   // Wait for power-on delay AND flush to complete.
-  // Uses unsigned subtraction which is safe across 32-bit clock rollover.
   // INIT_DELAY is the only power state tickPowerOn() can advance; waiting in
   // any other non-READY state (for example after invalidatePanelState())
   // could never make progress and would burn the whole timeout.
@@ -2467,7 +2502,7 @@ Status SSD1315::waitFlush(uint32_t nowMs, uint32_t timeoutMs) {
     const uint32_t currentMs = hasTimeHook ? _nowMs() : start;
     // Do not begin another bounded tick once the helper's total wait budget is
     // exhausted. In particular, no I2C transaction starts at the deadline.
-    const uint32_t elapsed = currentMs - start;
+    const uint32_t elapsed = elapsedMs(currentMs, start);
     if (elapsed >= timeoutMs) {
       if (isFlushing()) {
         const Status failure = _failFlush(
@@ -2659,6 +2694,7 @@ void SSD1315::clearDirty() {
     _gddramSynchronized = false;
     _inPageIteration = false;  // Discarded window data cannot certify a full frame.
   }
+  _flushRetryPending = false;
   _dirtyPages = 0;
   memset(_dirtyMinCol, 0xFF, sizeof(_dirtyMinCol));
   memset(_dirtyMaxCol, 0x00, sizeof(_dirtyMaxCol));
@@ -2675,8 +2711,7 @@ Status SSD1315::clearDirtyIfIdle() {
     return Error(Err::BUSY, "flush in progress");
   }
 
-  if (_dirtyPages != 0 &&
-      (_flushState == FlushState::ERROR || !_flushError.ok())) {
+  if (_flushRetryPending) {
     return Error(Err::STATE_ERROR, "dirty retry state pending");
   }
 
@@ -2704,7 +2739,7 @@ Status SSD1315::firstPage() {
     return Error(Err::BUSY,
                  "operation, result, or flush state owns framebuffer");
   }
-  if (_flushState == FlushState::ERROR && _dirtyPages != 0) {
+  if (_flushRetryPending) {
     return Error(Err::STATE_ERROR,
                  "dirty page retry must complete before firstPage");
   }
@@ -2716,10 +2751,6 @@ Status SSD1315::firstPage() {
     _flushStarted = false;
     _flushAccounted = false;
     _flushError = Ok();
-  }
-  if (_dirtyPages != 0 && !_flushError.ok()) {
-    return Error(Err::STATE_ERROR,
-                 "dirty page retry must complete before firstPage");
   }
 
   memset(_buffer, 0, getBufferSize());
@@ -3132,10 +3163,10 @@ void SSD1315::drawCircle(int16_t cx, int16_t cy, int16_t r, bool on) {
     plotIfVisible(static_cast<int32_t>(cx) + x, static_cast<int32_t>(cy) - y);
 
     y++;
-    err += 1 + 2 * y;
+    err += 2 * y - 1;
     if (2 * (err - x) + 1 > 0) {
       x--;
-      err += 1 - 2 * x;
+      err -= 2 * x + 1;
     }
   }
 }
@@ -3188,10 +3219,10 @@ void SSD1315::fillCircle(int16_t cx, int16_t cy, int16_t r, bool on) {
                       static_cast<int32_t>(cy) - y, 2 * y + 1);
 
     y++;
-    err += 1 + 2 * y;
+    err += 2 * y - 1;
     if (2 * (err - x) + 1 > 0) {
       x--;
-      err += 1 - 2 * x;
+      err -= 2 * x + 1;
     }
   }
 }

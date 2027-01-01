@@ -69,6 +69,7 @@ Choose the applicable commands from the repository root:
 .\scripts\pio.cmd run -e esp32s2dev
 .\scripts\pio.cmd run -e compat_pioarduino_54_s3
 python tools/check_core_timing_guard.py
+python tools/check_driver_tables.py
 python tools/check_cli_contract.py
 python tools/check_idf_example_contract.py
 python scripts/generate_version.py check

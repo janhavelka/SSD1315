@@ -11,8 +11,20 @@ later removed. Use [README.md](README.md) for current contracts and
 
 ## [Unreleased]
 
+### Added
+
+- `Config::clockStepMs` (default 1) for a clock with a coarser step, for example a
+  FreeRTOS tick count.
+- A table of the calls that write at the `SSD1315` class, and a table of the chip
+  functions with their calls in the README. `tools/check_driver_tables.py`
+  compares both with the code.
+
 ### Changed
 
+- The display-on guard is rounded up to whole clock steps and gets one step more,
+  because its start can lie inside of a step. With the default it is 1 ms longer.
+- A deadline of an operation counts as a time limit from the first poll on. A
+  deadline that is not ahead at this poll still ends the operation with `TIMEOUT`.
 - Reject a nonzero `startLine` for panels shorter than 64 rows with
   `INVALID_CONFIG` before I2C because it exposes unbuffered RAM rows.
   Use zero on shorter panels. A 64-row panel still accepts 0..63.
@@ -39,6 +51,22 @@ later removed. Use [README.md](README.md) for current contracts and
 
 ### Fixed
 
+- A time limit that has passed stays passed: a deadline looked valid again when
+  the next poll came more than 24.8 days later. A clock that goes back by up to
+  one minute no longer ends a wait or a limit at once.
+- A flush that ends before its first transfer no longer counts as a failure of the
+  transport, so it cannot report `OFFLINE`.
+- `currentPage` of a flush stays 0..7. It was 8 after a flush that ended on page 7.
+- During an initialization of a running panel, `panelPowerState()` and
+  `isSleeping()` show that the panel is off as soon as it has taken the command.
+- A refused flush request changes nothing: `requestFlushRect()` no longer marks its
+  rectangle, and the counters and the result of the last flush stay.
+- Fix missing pixels in circle outlines and fills. Circles with a radius of
+  2 pixels or more look different.
+- Let `clearDirtyIfIdle()` and `firstPage()` accept new edits after
+  `clearDirty()` discards data from a failed or cancelled flush.
+- Keep completed page windows ready for `nextPage()` after empty flush
+  requests so the driver does not send the same window twice.
 - Treat a scroll as running if activation ends with a timeout, data NACK or
   bus error. `setVerticalScrollArea()` returns `INVALID_CONFIG` if `scrollRows`
   is at or below the vertical offset of a scroll that is or may be running.

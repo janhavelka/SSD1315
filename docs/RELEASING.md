@@ -43,6 +43,7 @@ if ($remoteTag) { throw "Remote tag $releaseTag already exists" }
 
 python scripts/generate_version.py check
 python -B tools/check_core_timing_guard.py
+python -B tools/check_driver_tables.py
 python -B tools/check_cli_contract.py
 python -B tools/check_idf_example_contract.py
 python -B tools/test_hil_runner_parser.py

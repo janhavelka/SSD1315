@@ -71,6 +71,9 @@ jobs:
       - name: Enforce core timing guard
         run: python tools/check_core_timing_guard.py
 
+      - name: Compare the driver tables with the code
+        run: python tools/check_driver_tables.py
+
       - name: Run native tests
         run: pio test -e native
 

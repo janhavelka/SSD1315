@@ -198,8 +198,9 @@ struct Config {
   /// @brief Logical framebuffer width in pixels.
   /// @note Must be in range [1..128]. Validated in attach()/begin().
   /// @note GDDRAM writes address columns 0..width-1; no horizontal column
-  ///       offset is configurable. Accepted geometry does not validate a
-  ///       module's SEG wiring. Hardware scroll requires width == 128.
+  ///       offset is configurable. For a narrow panel that is wired from another
+  ///       column use 128 and draw at the columns of the panel. Accepted
+  ///       geometry does not validate a module's SEG wiring. Hardware scroll requires width == 128.
   uint8_t width = 128;
 
   /// @brief Display height in pixels. Must be multiple of 8.
@@ -293,6 +294,8 @@ struct Config {
   /// @note With no operation/result pending, startFlush() rejects STARTING
   ///       with PANEL_NOT_READY. An admitted legacy flush instead waits for
   ///       this guard before sending data.
+  /// @note The guard is rounded up to whole clock steps and gets one step more,
+  ///       see clockStepMs.
   uint32_t displayOnDelayMs = 100;
 
   /// @brief Select the blocking begin() compatibility sequence.
@@ -406,6 +409,13 @@ struct Config {
   /// @note Default: 3. Clamped to minimum 1 in attach(). OFFLINE is diagnostic
   ///       only and never gates explicit transport work.
   uint8_t offlineThreshold = 3;
+
+  // ========== Clock ==========
+
+  /// @brief Step of the millisecond clock in ms, range [1..100]. Default: 1.
+  /// @note A FreeRTOS tick count with 100 Hz has a step of 10 ms. Each wait for
+  ///       the panel is rounded up to whole steps and gets one step more.
+  uint32_t clockStepMs = 1;
 };
 
 /**
